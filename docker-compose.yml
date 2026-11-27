@@ -1,0 +1,40 @@
+services:
+  mia:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mia-consultant
+    ports:
+      - "3000:3000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: 3000
+      HOST: 0.0.0.0
+      MIA_DATA_DIR: /app/data
+      MIA_KNOWLEDGE_DIR: /app/knowledge
+      # Local Ollama running on the host. With the optional `ollama` profile below,
+      # set MIA_DOCKER_LLM_BASE_URL=http://ollama:11434/v1 instead.
+      MIA_LLM_BASE_URL: ${MIA_DOCKER_LLM_BASE_URL:-http://host.docker.internal:11434/v1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data
+      - ./knowledge:/app/knowledge
+    restart: unless-stopped
+
+  # Optional bundled Ollama. Start with:
+  #   docker compose --profile ollama up -d
+  # then set MIA_LLM_BASE_URL=http://ollama:11434/v1 in .env.
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["ollama"]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  ollama:

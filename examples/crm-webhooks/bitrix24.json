@@ -1,0 +1,28 @@
+{
+  "_comment": "Example Bitrix24 incoming-webhook calls made by Bitrix24Sink (POST ${webhookUrl}/crm.lead.add.json and crm.timeline.comment.add.json).",
+  "create_lead": {
+    "fields": {
+      "TITLE": "Website request: Ceramic mug set",
+      "NAME": "Anna Petrova",
+      "COMMENTS": "Request: Ceramic mug set\nPreferred time: Saturday morning\nChannel: web | Language: en\nSession: mia_abc123 | MIA lead: lead_01HZX",
+      "PHONE": [{ "VALUE": "+79991234567", "VALUE_TYPE": "WORK" }],
+      "ASSIGNED_BY_ID": 1,
+      "SOURCE_ID": "WEB"
+    },
+    "params": { "REGISTER_SONET_EVENT": "Y" }
+  },
+  "cancellation_comment": {
+    "fields": {
+      "ENTITY_ID": 77,
+      "ENTITY_TYPE": "lead",
+      "COMMENT": "MIA: request cancelled by the client at 2026-01-15T10:05:00.000Z (session mia_abc123)."
+    }
+  },
+  "escalation_comment": {
+    "fields": {
+      "ENTITY_ID": 77,
+      "ENTITY_TYPE": "lead",
+      "COMMENT": "MIA: human escalation requested\nReason: Client asked for a specialist\nContact: +79991234567\nChannel: web | Language: en\nSession: mia_abc123\nAt: 2026-01-15T10:06:00.000Z"
+    }
+  }
+}

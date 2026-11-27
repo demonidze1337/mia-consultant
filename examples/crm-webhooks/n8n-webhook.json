@@ -1,0 +1,22 @@
+{
+  "_comment": "Example inbound universal webhook payload for POST /api/channels/webhook (MIA_CHANNEL). Send it with X-MIA-Timestamp and X-MIA-Signature: sha256=<HMAC-SHA256 of `${timestamp}.${rawBody}`>.",
+  "externalUserId": "n8n-customer-42",
+  "text": "Здравствуйте! Можно записаться на мастер-класс в субботу?",
+  "langHint": "ru",
+  "channelName": "n8n",
+  "meta": {
+    "firstName": "Anna",
+    "source": "instagram",
+    "campaign": "spring-workshops"
+  },
+  "_response_example": {
+    "ok": true,
+    "sessionId": "mia_7Yh2r4...",
+    "channel": "webhook",
+    "lang": "ru",
+    "reply": "Здравствуйте! Конечно, суббота свободна. На сколько человек записать?",
+    "citations": [],
+    "activeLead": null,
+    "cards": []
+  }
+}

@@ -3,6 +3,7 @@
   "references": [
     { "path": "packages/core" },
     { "path": "packages/integrations" },
-    { "path": "packages/channels" }
+    { "path": "packages/channels" },
+    { "path": "apps/server" }
   ]
 }

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MIA Widget — 2-line embed</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+        background: #f8fafc;
+        color: #0f172a;
+      }
+      main {
+        max-width: 640px;
+        padding: 40px;
+        text-align: center;
+      }
+      code {
+        background: #eef2ff;
+        border-radius: 7px;
+        padding: 2px 6px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Your website</h1>
+      <p>
+        The chat bubble in the corner is a Shadow-DOM Web Component. These are the only two lines you need
+        before <code>&lt;/body&gt;</code>:
+      </p>
+      <pre><code>&lt;script src="http://localhost:3000/widget/mia-widget.js" defer&gt;&lt;/script&gt;
+&lt;mia-chat-widget api-url="http://localhost:3000" title="Atelier support" accent-color="#6d5dfc"&gt;&lt;/mia-chat-widget&gt;</code></pre>
+    </main>
+
+    <!-- The two lines that matter -->
+    <script src="http://localhost:3000/widget/mia-widget.js" defer></script>
+    <mia-chat-widget api-url="http://localhost:3000" title="Atelier support" accent-color="#6d5dfc"></mia-chat-widget>
+  </body>
+</html>

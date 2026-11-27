@@ -17,6 +17,7 @@
   "include": [
     "packages/core/src/**/*.ts",
     "packages/integrations/src/**/*.ts",
-    "packages/channels/src/**/*.ts"
+    "packages/channels/src/**/*.ts",
+    "apps/server/src/**/*.ts"
   ]
 }

@@ -12,6 +12,7 @@ build/
 google-key*.json
 
 # Local DB & Logs
+data/
 *.db
 *.db-shm
 *.db-wal

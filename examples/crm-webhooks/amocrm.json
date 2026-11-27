@@ -1,0 +1,39 @@
+{
+  "_comment": "Example amoCRM API v4 request bodies sent by AmoCrmSink (POST /api/v4/leads/complex then POST /api/v4/leads/{id}/notes).",
+  "create_lead": [
+    {
+      "name": "Website request: Ceramic mug set",
+      "pipeline_id": 7412345,
+      "status_id": 33156789,
+      "_embedded": {
+        "contacts": [
+          {
+            "name": "Anna Petrova",
+            "custom_fields_values": [
+              {
+                "field_code": "PHONE",
+                "values": [{ "value": "+79991234567", "enum_code": "WORK" }]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "add_note": [
+    {
+      "note_type": "common",
+      "params": {
+        "text": "MIA: new request\nName: Anna Petrova\nPhone: +79991234567\nRequest: Ceramic mug set\nPreferred time: Saturday morning\nChannel: web | Language: en\nSession: mia_abc123 | Lead: lead_01HZX"
+      }
+    }
+  ],
+  "cancellation_note": [
+    {
+      "note_type": "common",
+      "params": {
+        "text": "MIA: request cancelled by the client at 2026-01-15T10:05:00.000Z (session mia_abc123)."
+      }
+    }
+  ]
+}
