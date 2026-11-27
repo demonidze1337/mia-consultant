@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false,
+    "noEmit": true,
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": false,
+    "rootDir": ".",
+    "types": ["node"],
+    "paths": {
+      "@mia/core": ["./packages/core/src/index.ts"],
+      "@mia/integrations": ["./packages/integrations/src/index.ts"]
+    }
+  },
+  "include": ["packages/*/src/**/*.ts"]
+}
