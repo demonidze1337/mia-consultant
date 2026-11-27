@@ -1,0 +1,762 @@
+/**
+ * Web widget HTTP + SSE API.
+ *
+ * Deep-dive (MASTER_PROMPT §0):
+ * 1. Reference: sessions were keyed by client IP (shared NAT = shared chat), there was no CORS or
+ *    origin allowlist, no rate limiting, and replies were polled/duplicated instead of streamed.
+ * 2. Integration: `<mia-chat-widget>` bootstraps a session, restores history, posts messages into
+ *    `SmartMessageBuffer`, consumes `MiaEngine` events over SSE, and submits inline lead/escalation
+ *    forms through the exact same `executeNativeTool` path as the LLM tools.
+ * 3. Weaknesses: trusting `X-Forwarded-For` unconditionally, deriving identity from IP, a second
+ *    message during generation producing two replies, and forms bypassing validation/CRM logic.
+ * 4. Design: HMAC session tokens only (random `generateSessionId`, never IP), strict origin
+ *    allowlist + CORS, IP limiter used *only* as a throttle, a per-session `WidgetChatCoordinator`
+ *    that bridges buffer flushes to engine streams, and supersede semantics that close stale SSE
+ *    streams while the merged turn delivers one answer.
+ * 5. Extras: localized 401/403/429 bodies, replay-safe history, interactive lead actions reusing
+ *    tool validation/rollback, and no-store responses.
+ */
+
+import { Hono, type Context } from 'hono';
+import { streamSSE } from 'hono/streaming';
+import { z } from 'zod';
+import {
+  executeNativeTool,
+  generateSessionId,
+  normalizeLanguageTag,
+  t,
+} from '@mia/core';
+import type {
+  KnowledgeCitation,
+  LeadRecord,
+  MessageBatch,
+  SessionTokenPayload,
+  SmartMessageBuffer,
+  SupportedLanguage,
+  ToolExecutionContext,
+  ToolExecutionResult,
+  ToolName,
+  WidgetCardPayload,
+} from '@mia/core';
+import type {
+  WidgetApiOptions,
+  WidgetHistoryResponse,
+  WidgetSessionResponse,
+  WidgetSseEvent,
+} from './types.js';
+
+/* -------------------------------------------------------------------------------------------------
+ * Errors / helpers
+ * ------------------------------------------------------------------------------------------------ */
+
+type JsonStatus = 400 | 401 | 403 | 404 | 413 | 429 | 500 | 502;
+
+function errorResponse(c: Context, status: JsonStatus, body: Record<string, unknown>) {
+  c.header('Cache-Control', 'no-store');
+  return c.json(body, status);
+}
+
+function normalizeHint(value: string | undefined | null): SupportedLanguage | null {
+  if (typeof value !== 'string' || value.trim() === '') return null;
+  return normalizeLanguageTag(value);
+}
+
+function resolveLang(...candidates: Array<string | null | undefined>): SupportedLanguage {
+  for (const candidate of candidates) {
+    const normalized = normalizeLanguageTag(candidate ?? null);
+    if (normalized) return normalized;
+  }
+  return 'en';
+}
+
+function isOriginAllowed(origin: string, allowed: readonly string[]): boolean {
+  if (allowed.length === 0) return false;
+  for (const pattern of allowed) {
+    if (pattern === '*') return true;
+    if (pattern === origin) return true;
+    if (pattern.includes('*')) {
+      const escaped = pattern
+        .split('*')
+        .map((part) => part.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'))
+        .join('[^/]+');
+      if (new RegExp(`^${escaped}$`, 'u').test(origin)) return true;
+    }
+  }
+  return false;
+}
+
+/** IP is used strictly for throttling; it never becomes or influences a session id. */
+function clientThrottleKey(c: Context, trustProxyHeaders: boolean): string {
+  if (trustProxyHeaders) {
+    const forwarded = c.req.header('x-forwarded-for')?.split(',')[0]?.trim();
+    if (forwarded) return forwarded;
+    const realIp = c.req.header('x-real-ip')?.trim();
+    if (realIp) return realIp;
+  }
+  return 'unknown';
+}
+
+function extractSessionToken(c: Context): string | null {
+  const authorization = c.req.header('authorization')?.trim();
+  if (authorization) {
+    const match = /^Bearer\s+(.+)$/iu.exec(authorization);
+    if (match?.[1]) return match[1].trim();
+  }
+  const header = c.req.header('x-mia-session')?.trim();
+  return header && header !== '' ? header : null;
+}
+
+function authenticate(c: Context, options: WidgetApiOptions): { token: string; payload: SessionTokenPayload } | null {
+  const token = extractSessionToken(c);
+  if (token === null) return null;
+  const verified = options.tokenService.verify(token);
+  if (!verified.valid || verified.payload.ch !== 'web') return null;
+  return { token, payload: verified.payload };
+}
+
+type BodyRead = { ok: true; value: unknown } | { ok: false };
+
+async function readJsonBody(c: Context): Promise<BodyRead> {
+  try {
+    return { ok: true, value: await c.req.json() };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function validationDetails(error: z.ZodError): Array<{ path: string; message: string }> {
+  return error.issues.map((issue) => ({ path: issue.path.join('.'), message: issue.message }));
+}
+
+function msUntilNextUtcMidnight(nowMs: number): number {
+  const now = new Date(nowMs);
+  const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+  return Math.max(1_000, next - nowMs);
+}
+
+/* -------------------------------------------------------------------------------------------------
+ * SSE turn coordinator
+ * ------------------------------------------------------------------------------------------------ */
+
+export interface WidgetTurnSubscription extends AsyncIterable<WidgetSseEvent> {
+  close(): void;
+  readonly closed: boolean;
+}
+
+class TurnChannel implements WidgetTurnSubscription {
+  private queue: WidgetSseEvent[] = [];
+  private waiter: ((result: IteratorResult<WidgetSseEvent>) => void) | null = null;
+  closed = false;
+  readonly sessionId: string;
+
+  constructor(
+    sessionId: string,
+    private readonly onClose: (channel: TurnChannel) => void,
+  ) {
+    this.sessionId = sessionId;
+  }
+
+  push(event: WidgetSseEvent): void {
+    if (this.closed) return;
+    if (this.waiter) {
+      const waiter = this.waiter;
+      this.waiter = null;
+      waiter({ value: event, done: false });
+      return;
+    }
+    this.queue.push(event);
+  }
+
+  supersede(reason: string): void {
+    this.push({ type: 'superseded', reason });
+    this.close();
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.onClose(this);
+    if (this.waiter) {
+      const waiter = this.waiter;
+      this.waiter = null;
+      waiter({ value: undefined, done: true });
+    }
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<WidgetSseEvent> {
+    return {
+      next: () => {
+        const queued = this.queue.shift();
+        if (queued !== undefined) return Promise.resolve({ value: queued, done: false });
+        if (this.closed) return Promise.resolve({ value: undefined, done: true });
+        return new Promise<IteratorResult<WidgetSseEvent>>((resolve) => {
+          this.waiter = resolve;
+        });
+      },
+    };
+  }
+}
+
+interface SessionTurns {
+  waiting: Set<TurnChannel>;
+  active: Set<TurnChannel> | null;
+}
+
+const SUPERSEDED_REASON = 'superseded_by_newer_message';
+
+/**
+ * Bridges `SmartMessageBuffer` flushes to one `MiaEngine` turn per session and fans engine events
+ * out to live SSE subscribers. A newer chat request supersedes the previous subscriber so exactly
+ * one stream receives the merged answer.
+ */
+export class WidgetChatCoordinator {
+  private static readonly byBuffer = new WeakMap<SmartMessageBuffer, WidgetChatCoordinator>();
+
+  private readonly engine: WidgetApiOptions['engine'];
+  private readonly buffer: SmartMessageBuffer;
+  private readonly sessions = new Map<string, SessionTurns>();
+
+  constructor(options: { buffer: SmartMessageBuffer; engine: WidgetApiOptions['engine'] }) {
+    if (!options?.buffer || !options.engine) {
+      throw new TypeError('WidgetChatCoordinator requires a buffer and an engine.');
+    }
+    this.buffer = options.buffer;
+    this.engine = options.engine;
+    this.buffer.setOnFlush((batch, signal) => this.handleBatch(batch, signal));
+    WidgetChatCoordinator.byBuffer.set(this.buffer, this);
+  }
+
+  static resolve(buffer: SmartMessageBuffer, engine: WidgetApiOptions['engine']): WidgetChatCoordinator {
+    const existing = WidgetChatCoordinator.byBuffer.get(buffer);
+    if (existing && existing.engine === engine) return existing;
+    return new WidgetChatCoordinator({ buffer, engine });
+  }
+
+  /** Registers a subscriber that will receive the next turn for this session. */
+  subscribe(sessionId: string): WidgetTurnSubscription {
+    const state = this.getState(sessionId);
+    const channel = new TurnChannel(sessionId, (closed) => {
+      state.waiting.delete(closed);
+      state.active?.delete(closed);
+      this.cleanup(sessionId, state);
+    });
+    state.waiting.add(channel);
+    return channel;
+  }
+
+  /** Sends `superseded` to every older stream for this session and closes it. */
+  supersedeOthers(sessionId: string, keep: WidgetTurnSubscription, reason: string = SUPERSEDED_REASON): void {
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+    for (const channel of [...state.waiting]) {
+      if (channel !== keep) channel.supersede(reason);
+    }
+    if (state.active) {
+      for (const channel of [...state.active]) {
+        if (channel !== keep) channel.supersede(reason);
+      }
+    }
+  }
+
+  /** Runs the engine for one buffer batch and streams its events to the turn subscribers. */
+  async handleBatch(batch: MessageBatch, signal: AbortSignal): Promise<void> {
+    const state = this.getState(batch.sessionId);
+    if (state.active && state.active.size > 0) {
+      for (const old of [...state.active]) old.supersede(SUPERSEDED_REASON);
+    }
+
+    const subscribers = new Set(state.waiting);
+    state.waiting.clear();
+    state.active = subscribers;
+
+    let finished = false;
+    try {
+      for await (const event of this.engine.processMessage({
+        sessionId: batch.sessionId,
+        channel: batch.channel,
+        text: batch.text,
+        ...(batch.lang ? { langHint: batch.lang } : {}),
+        signal,
+      })) {
+        if (signal.aborted) break;
+        for (const subscriber of subscribers) subscriber.push(event);
+        if (event.type === 'done' || event.type === 'error') {
+          finished = true;
+          break;
+        }
+      }
+
+      if (!finished && signal.aborted) {
+        const reason = abortReason(signal);
+        for (const subscriber of subscribers) {
+          if (/supersed/iu.test(reason)) {
+            subscriber.push({ type: 'superseded', reason: SUPERSEDED_REASON });
+          } else {
+            subscriber.push({
+              type: 'error',
+              code: 'aborted',
+              message: 'Generation was aborted.',
+              retryable: true,
+            });
+          }
+        }
+      }
+    } catch (error) {
+      if (!signal.aborted) {
+        for (const subscriber of subscribers) {
+          subscriber.push({
+            type: 'error',
+            code: 'engine_error',
+            message: error instanceof Error ? error.message : String(error),
+            retryable: true,
+          });
+        }
+      }
+    } finally {
+      for (const subscriber of subscribers) subscriber.close();
+      if (state.active === subscribers) state.active = null;
+      this.cleanup(batch.sessionId, state);
+    }
+  }
+
+  private getState(sessionId: string): SessionTurns {
+    let state = this.sessions.get(sessionId);
+    if (!state) {
+      state = { waiting: new Set(), active: null };
+      this.sessions.set(sessionId, state);
+    }
+    return state;
+  }
+
+  private cleanup(sessionId: string, state: SessionTurns): void {
+    // A newer subscription may have replaced the map entry while the old turn was finishing; never
+    // delete a state object that is no longer the active one for this session.
+    if (this.sessions.get(sessionId) !== state) return;
+    if (state.waiting.size === 0 && (state.active === null || state.active.size === 0)) {
+      this.sessions.delete(sessionId);
+    }
+  }
+}
+
+function abortReason(signal: AbortSignal): string {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) return reason.message;
+  if (typeof reason === 'string') return reason;
+  return '';
+}
+
+/* -------------------------------------------------------------------------------------------------
+ * Router
+ * ------------------------------------------------------------------------------------------------ */
+
+const SessionBodySchema = z.object({
+  sessionToken: z.string().min(1).max(2_048).optional(),
+  lang: z.string().max(35).optional(),
+});
+
+const TypingBodySchema = z.object({
+  typing: z.boolean(),
+});
+
+const ChatBodySchema = z.object({
+  message: z.string().trim().min(1).max(20_000),
+  typing: z.boolean().optional(),
+  lang: z.string().max(35).optional(),
+  meta: z.record(z.string(), z.unknown()).optional(),
+});
+
+const LeadActionBodySchema = z.object({
+  action: z.enum(['submit_lead', 'cancel_lead', 'escalate']),
+  lang: z.string().max(35).optional(),
+  name: z.string().max(120).optional(),
+  phone: z.string().max(64).optional(),
+  request_summary: z.string().max(2_000).optional(),
+  preferred_time: z.string().max(120).optional(),
+  comment: z.string().max(1_000).optional(),
+  reason: z.string().max(1_000).optional(),
+  contact: z.string().max(200).optional(),
+});
+
+export interface WidgetLeadActionResponse {
+  ok: boolean;
+  lang: SupportedLanguage;
+  result: ToolExecutionResult;
+  card?: WidgetCardPayload;
+  activeLead: LeadRecord | null;
+  citations: KnowledgeCitation[];
+}
+
+export function createWidgetRouter(options: WidgetApiOptions): Hono {
+  if (!options?.storage || !options.engine || !options.buffer || !options.tokenService || !options.knowledge) {
+    throw new TypeError('createWidgetRouter requires storage, engine, buffer, tokenService and knowledge.');
+  }
+
+  const router = new Hono();
+  const allowedOrigins = options.allowedOrigins ?? ['*'];
+  const quickReplies = [...(options.defaultQuickReplies ?? [])];
+  const coordinator = WidgetChatCoordinator.resolve(options.buffer, options.engine);
+  const rateLimiter = options.rateLimiter;
+
+  router.use('*', async (c, next) => {
+    const origin = c.req.header('origin');
+    const allowed = origin === undefined || isOriginAllowed(origin, allowedOrigins);
+
+    if (allowed && origin !== undefined) {
+      c.header('Access-Control-Allow-Origin', allowedOrigins.includes('*') ? '*' : origin);
+      c.header('Vary', 'Origin');
+    } else if (allowed && allowedOrigins.includes('*')) {
+      c.header('Access-Control-Allow-Origin', '*');
+    }
+    c.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    c.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-MIA-Session');
+    c.header('Access-Control-Max-Age', '86400');
+    c.header('Cache-Control', 'no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
+
+    if (c.req.method === 'OPTIONS') {
+      if (!allowed) {
+        return errorResponse(c, 403, { error: 'origin_not_allowed', message: 'Origin is not allowed.' });
+      }
+      return c.body(null, 204);
+    }
+    if (!allowed) {
+      return errorResponse(c, 403, { error: 'origin_not_allowed', message: 'Origin is not allowed.' });
+    }
+
+    return await next();
+  });
+
+  /* ------------------------------- session bootstrap ------------------------------- */
+
+  router.post('/api/widget/session', async (c) => {
+    const read = await readJsonBody(c);
+    if (!read.ok) {
+      return errorResponse(c, 400, { error: 'invalid_body', message: 'Request body must be valid JSON.' });
+    }
+    const parsed = SessionBodySchema.safeParse(read.value ?? {});
+    if (!parsed.success) {
+      return errorResponse(c, 400, {
+        error: 'invalid_body',
+        message: 'Invalid session request.',
+        issues: validationDetails(parsed.error),
+      });
+    }
+
+    const hint = normalizeHint(parsed.data.lang);
+    const providedToken = parsed.data.sessionToken?.trim();
+
+    if (providedToken) {
+      const verified = options.tokenService.verify(providedToken);
+      if (verified.valid && verified.payload.ch === 'web') {
+        const sessionId = verified.payload.sid;
+        let session = options.storage.getSession(sessionId);
+        if (!session) {
+          session = options.storage.getOrCreateSession({
+            sessionId,
+            channel: 'web',
+            lang: hint ?? 'en',
+          });
+        } else if (hint && normalizeLanguageTag(session.lang) !== hint) {
+          session = options.storage.updateSessionLang(sessionId, hint);
+        }
+
+        const response: WidgetSessionResponse = {
+          sessionToken: providedToken,
+          sessionId,
+          lang: session.lang,
+          activeLead: options.storage.getActiveLead(sessionId),
+          quickReplies,
+        };
+        return c.json(response);
+      }
+    }
+
+    const sessionId = generateSessionId();
+    const session = options.storage.getOrCreateSession({
+      sessionId,
+      channel: 'web',
+      lang: hint ?? 'en',
+    });
+    const sessionToken = options.tokenService.issue(sessionId, 'web');
+
+    const response: WidgetSessionResponse = {
+      sessionToken,
+      sessionId,
+      lang: session.lang,
+      activeLead: options.storage.getActiveLead(sessionId),
+      quickReplies,
+    };
+    return c.json(response);
+  });
+
+  /* ------------------------------- history ------------------------------- */
+
+  router.get('/api/widget/history', (c) => {
+    const auth = authenticate(c, options);
+    if (!auth) {
+      return errorResponse(c, 401, { error: 'unauthorized', message: 'A valid session token is required.' });
+    }
+
+    const session = options.storage.getSession(auth.payload.sid);
+    if (!session) {
+      return errorResponse(c, 401, { error: 'session_expired', message: 'This session no longer exists.' });
+    }
+
+    const messages = options.storage
+      .getRecentMessages(auth.payload.sid, 60)
+      .filter(
+        (message) =>
+          (message.role === 'user' || message.role === 'assistant') &&
+          message.content.trim() !== '' &&
+          (message.role !== 'assistant' || (message.toolCalls?.length ?? 0) === 0),
+      )
+      .map((message) => ({
+        id: message.id,
+        role: message.role,
+        content: message.content,
+        createdAt: message.createdAt,
+      }));
+
+    const response: WidgetHistoryResponse = {
+      sessionId: auth.payload.sid,
+      lang: session.lang,
+      messages,
+      activeLead: options.storage.getActiveLead(auth.payload.sid),
+    };
+    return c.json(response);
+  });
+
+  /* ------------------------------- typing ------------------------------- */
+
+  router.post('/api/widget/typing', async (c) => {
+    const auth = authenticate(c, options);
+    if (!auth) {
+      return errorResponse(c, 401, { error: 'unauthorized', message: 'A valid session token is required.' });
+    }
+
+    const read = await readJsonBody(c);
+    if (!read.ok) {
+      return errorResponse(c, 400, { error: 'invalid_body', message: 'Request body must be valid JSON.' });
+    }
+    const parsed = TypingBodySchema.safeParse(read.value ?? {});
+    if (!parsed.success) {
+      return errorResponse(c, 400, {
+        error: 'invalid_body',
+        message: 'Invalid typing payload.',
+        issues: validationDetails(parsed.error),
+      });
+    }
+
+    const result = options.buffer.notifyTyping(auth.payload.sid, parsed.data.typing);
+    return c.json({ ok: true, ...result });
+  });
+
+  /* ------------------------------- chat (SSE) ------------------------------- */
+
+  router.post('/api/widget/chat', async (c) => {
+    const auth = authenticate(c, options);
+    if (!auth) {
+      return errorResponse(c, 401, { error: 'unauthorized', message: 'A valid session token is required.' });
+    }
+
+    const read = await readJsonBody(c);
+    if (!read.ok) {
+      return errorResponse(c, 400, { error: 'invalid_body', message: 'Request body must be valid JSON.' });
+    }
+    const parsed = ChatBodySchema.safeParse(read.value ?? {});
+    if (!parsed.success) {
+      return errorResponse(c, 400, {
+        error: 'invalid_body',
+        message: 'Invalid chat payload.',
+        issues: validationDetails(parsed.error),
+      });
+    }
+
+    const sessionId = auth.payload.sid;
+    const existingSession = options.storage.getSession(sessionId);
+    const session = existingSession
+      ? existingSession
+      : options.storage.getOrCreateSession({
+          sessionId,
+          channel: 'web',
+          lang: normalizeHint(parsed.data.lang) ?? 'en',
+        });
+    const lang = resolveLang(normalizeHint(parsed.data.lang), session.lang);
+
+    if (rateLimiter) {
+      const observed = rateLimiter.consume(clientThrottleKey(c, options.trustProxyHeaders === true));
+      if (!observed.allowed) {
+        const retryAfterMs = Math.max(0, observed.resetAtMs - Date.now());
+        c.header('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1_000))));
+        return errorResponse(c, 429, {
+          error: 'rate_limited',
+          message: t(lang, 'system.rate_limited'),
+          retryAfterMs,
+        });
+      }
+    }
+
+    const subscription = coordinator.subscribe(sessionId);
+    let pushResult;
+    try {
+      pushResult = await options.buffer.push({
+        sessionId,
+        channel: 'web',
+        text: parsed.data.message,
+        lang,
+        ...(parsed.data.typing !== undefined ? { typing: parsed.data.typing } : {}),
+        ...(parsed.data.meta !== undefined ? { meta: parsed.data.meta } : {}),
+      });
+    } catch (error) {
+      subscription.close();
+      return errorResponse(c, 500, {
+        error: 'buffer_error',
+        message: error instanceof Error ? error.message : 'Could not queue the message.',
+      });
+    }
+
+    if (!pushResult.accepted) {
+      subscription.close();
+      if (pushResult.reason === 'banned') {
+        const bannedUntilMs = pushResult.bannedUntil ? Date.parse(pushResult.bannedUntil) : Number.NaN;
+        const minutes = Number.isNaN(bannedUntilMs)
+          ? 1
+          : Math.max(1, Math.ceil((bannedUntilMs - Date.now()) / 60_000));
+        return errorResponse(c, 403, {
+          error: 'banned',
+          message: t(lang, 'system.banned', { minutes }),
+          bannedUntil: pushResult.bannedUntil ?? null,
+        });
+      }
+      if (pushResult.reason === 'daily_limit') {
+        const retryAfterMs = msUntilNextUtcMidnight(Date.now());
+        c.header('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1_000))));
+        return errorResponse(c, 429, {
+          error: 'daily_limit',
+          message: t(lang, 'system.daily_limit'),
+          retryAfterMs,
+          used: pushResult.used,
+          limit: pushResult.limit,
+        });
+      }
+      return errorResponse(c, 400, {
+        error: pushResult.reason,
+        message: t(lang, 'system.error'),
+      });
+    }
+
+    coordinator.supersedeOthers(sessionId, subscription);
+
+    return streamSSE(c, async (stream) => {
+      let closed = false;
+      stream.onAbort(() => {
+        closed = true;
+        subscription.close();
+      });
+
+      try {
+        for await (const event of subscription) {
+          if (closed) break;
+          await stream.writeSSE({
+            event: event.type,
+            data: JSON.stringify(event),
+          });
+        }
+      } finally {
+        subscription.close();
+      }
+    });
+  });
+
+  /* ------------------------------- interactive lead actions ------------------------------- */
+
+  router.post('/api/widget/lead-action', async (c) => {
+    const auth = authenticate(c, options);
+    if (!auth) {
+      return errorResponse(c, 401, { error: 'unauthorized', message: 'A valid session token is required.' });
+    }
+
+    const read = await readJsonBody(c);
+    if (!read.ok) {
+      return errorResponse(c, 400, { error: 'invalid_body', message: 'Request body must be valid JSON.' });
+    }
+    const parsed = LeadActionBodySchema.safeParse(read.value ?? {});
+    if (!parsed.success) {
+      return errorResponse(c, 400, {
+        error: 'invalid_body',
+        message: 'Invalid lead action payload.',
+        issues: validationDetails(parsed.error),
+      });
+    }
+
+    const sessionId = auth.payload.sid;
+    const existingSession = options.storage.getSession(sessionId);
+    const session = existingSession
+      ? existingSession
+      : options.storage.getOrCreateSession({
+          sessionId,
+          channel: 'web',
+          lang: normalizeHint(parsed.data.lang) ?? 'en',
+        });
+    const lang = resolveLang(normalizeHint(parsed.data.lang), session.lang);
+
+    const body = parsed.data;
+    const toolName: ToolName =
+      body.action === 'submit_lead'
+        ? 'submit_lead'
+        : body.action === 'cancel_lead'
+          ? 'cancel_lead'
+          : 'escalate_to_human';
+    const toolArgs =
+      body.action === 'submit_lead'
+        ? {
+            name: body.name ?? '',
+            phone: body.phone ?? '',
+            request_summary: body.request_summary ?? '',
+            ...(body.preferred_time !== undefined ? { preferred_time: body.preferred_time } : {}),
+            ...(body.comment !== undefined ? { comment: body.comment } : {}),
+          }
+        : body.action === 'cancel_lead'
+          ? { ...(body.reason !== undefined ? { reason: body.reason } : {}) }
+          : {
+              reason: body.reason ?? '',
+              ...(body.contact !== undefined ? { contact: body.contact } : {}),
+            };
+
+    const cards: WidgetCardPayload[] = [];
+    const citations: KnowledgeCitation[] = [];
+    const toolContext: ToolExecutionContext = {
+      sessionId,
+      channel: 'web',
+      lang,
+      storage: options.storage,
+      knowledge: options.knowledge,
+      validationLimits: options.validationLimits,
+      nowMs: () => Date.now(),
+      ...(options.onLeadEvent ? { onLeadEvent: options.onLeadEvent } : {}),
+      ...(options.onAdminAlert ? { onAdminAlert: options.onAdminAlert } : {}),
+      onCard: (card) => cards.push(card),
+      onCitations: (items) => citations.push(...items),
+    };
+
+    try {
+      const result = await executeNativeTool(toolName, toolArgs, toolContext);
+      const response: WidgetLeadActionResponse = {
+        ok: result.ok,
+        lang,
+        result,
+        ...(cards[0] ? { card: cards[0] } : {}),
+        activeLead: options.storage.getActiveLead(sessionId),
+        citations,
+      };
+      return c.json(response);
+    } catch (error) {
+      return errorResponse(c, 500, {
+        error: 'lead_action_failed',
+        message: error instanceof Error ? error.message : 'Lead action failed.',
+      });
+    }
+  });
+
+  return router;
+}

@@ -1,0 +1,25 @@
+{
+  "name": "@mia/channels",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.json",
+    "typecheck": "tsc -b tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@mia/core": "*",
+    "@mia/integrations": "*",
+    "grammy": "^1.48.0",
+    "hono": "^4.13.23",
+    "zod": "^4.6.7"
+  }
+}

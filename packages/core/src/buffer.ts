@@ -206,7 +206,7 @@ export function isCompleteQuestion(text: string): boolean {
 export class SmartMessageBuffer {
   private readonly storage: MiaStorage;
   private readonly limits: BufferLimitsConfig;
-  private readonly onFlush: SmartMessageBufferOptions['onFlush'];
+  private onFlush: SmartMessageBufferOptions['onFlush'];
   private readonly onAdminAlert: SmartMessageBufferOptions['onAdminAlert'];
   private readonly onError: SmartMessageBufferOptions['onError'];
   private readonly now: () => number;
@@ -240,6 +240,17 @@ export class SmartMessageBuffer {
 
   get isDisposed(): boolean {
     return this.disposed;
+  }
+
+  /**
+   * Replaces the downstream flush handler. Used by `WidgetChatCoordinator` so the web SSE layer can
+   * own the buffer → engine bridge without a circular constructor dependency.
+   */
+  setOnFlush(handler: SmartMessageBufferOptions['onFlush']): void {
+    if (typeof handler !== 'function') {
+      throw new TypeError('SmartMessageBuffer.setOnFlush expects a function.');
+    }
+    this.onFlush = handler;
   }
 
   getTrackedSessionCount(): number {

@@ -10,8 +10,13 @@
     "types": ["node"],
     "paths": {
       "@mia/core": ["./packages/core/src/index.ts"],
-      "@mia/integrations": ["./packages/integrations/src/index.ts"]
+      "@mia/integrations": ["./packages/integrations/src/index.ts"],
+      "@mia/channels": ["./packages/channels/src/index.ts"]
     }
   },
-  "include": ["packages/*/src/**/*.ts"]
+  "include": [
+    "packages/core/src/**/*.ts",
+    "packages/integrations/src/**/*.ts",
+    "packages/channels/src/**/*.ts"
+  ]
 }
