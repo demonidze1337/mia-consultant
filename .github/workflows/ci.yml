@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    env:
+      CI: 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Use Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test
+        run: npm test
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Widget bundle size gate
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const file = 'packages/widget/dist/mia-widget.js';
+            const limit = 71680;
+            const size = fs.statSync(file).size;
+            console.log(file + ': ' + size + ' bytes (limit ' + limit + ')');
+            if (size >= limit) {
+              console.error('Widget bundle exceeds the size budget: ' + size + ' >= ' + limit + ' bytes');
+              process.exit(1);
+            }
+          "

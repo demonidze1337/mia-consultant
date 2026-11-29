@@ -52,6 +52,20 @@ function textToQuickReplies(value: string): string[] {
     .slice(0, 8);
 }
 
+/** Normalises preferred-time pills (max 8, 40 chars each) for the preview and embed snippet. */
+function textToTimeSlots(value: string): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const line of value.split('\n')) {
+    const slot = line.trim().slice(0, 40);
+    if (slot === '' || seen.has(slot)) continue;
+    seen.add(slot);
+    result.push(slot);
+    if (result.length >= 8) break;
+  }
+  return result;
+}
+
 export function DemoPanel({
   config,
   onSaved,
@@ -61,6 +75,7 @@ export function DemoPanel({
 }) {
   const [appearance, setAppearance] = useState<WidgetAppearance>(config.widget);
   const [quickText, setQuickText] = useState(quickRepliesToText(config.widget.quickReplies));
+  const [slotText, setSlotText] = useState('');
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -78,6 +93,7 @@ export function DemoPanel({
   };
 
   const iframeDoc = useMemo(() => {
+    const slots = textToTimeSlots(slotText);
     const attrs = [
       `open`,
       `theme="${escapeAttr(preview.theme)}"`,
@@ -87,6 +103,7 @@ export function DemoPanel({
       `subtitle="${escapeAttr(preview.subtitle)}"`,
       `lang="${escapeAttr(preview.lang)}"`,
       `quick-replies="${escapeAttr(JSON.stringify(preview.quickReplies))}"`,
+      ...(slots.length > 0 ? [`time-slots="${escapeAttr(JSON.stringify(slots))}"`] : []),
     ].join(' ');
     const dark = preview.theme === 'dark';
     return `<!doctype html>
@@ -111,14 +128,18 @@ export function DemoPanel({
   <mia-chat-widget ${attrs}></mia-chat-widget>
 </body>
 </html>`;
-  }, [preview]);
+  }, [preview, slotText]);
 
   const embedSnippet = `<script src="${origin}/widget/mia-widget.js" defer></script>
 <mia-chat-widget api-url="${origin}" title="${escapeAttr(appearance.title)}" accent-color="${escapeAttr(
     appearance.accentColor,
   )}" theme="${escapeAttr(appearance.theme)}" position="${escapeAttr(appearance.position)}" lang="${escapeAttr(
     appearance.lang,
-  )}" quick-replies="${escapeAttr(JSON.stringify(appearance.quickReplies))}"></mia-chat-widget>`;
+  )}" quick-replies="${escapeAttr(JSON.stringify(appearance.quickReplies))}"${
+    textToTimeSlots(slotText).length > 0
+      ? ` time-slots="${escapeAttr(JSON.stringify(textToTimeSlots(slotText)))}"`
+      : ''
+  }></mia-chat-widget>`;
 
   const save = async (): Promise<void> => {
     setSaving(true);
@@ -234,6 +255,17 @@ export function DemoPanel({
                   }}
                 />
               </Field>
+              <Field label="Preferred time slots" hint="one per line · pills">
+                <TextArea
+                  value={slotText}
+                  placeholder={'Today 18:00\nTomorrow 10:00\nTomorrow 15:00'}
+                  onChange={(event) => setSlotText(event.target.value)}
+                />
+              </Field>
+              <p className="text-[11px] leading-relaxed text-slate-400">
+                1-click pills for the lead form. Included in the preview and embed snippet — not saved
+                as a server default.
+              </p>
             </div>
             <div className="mt-3 space-y-2">
               <ErrorNote message={error} />
@@ -265,7 +297,7 @@ export function DemoPanel({
             <span className="text-[11px] text-slate-400">{preview.theme} · {preview.position}</span>
           </div>
           <iframe
-            key={JSON.stringify(preview)}
+            key={`${JSON.stringify(preview)}|${slotText}`}
             title="MIA widget preview"
             srcDoc={iframeDoc}
             sandbox="allow-scripts allow-same-origin allow-forms"

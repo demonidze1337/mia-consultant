@@ -399,6 +399,21 @@ export function mergeConfigUpdate(
   return deepMerge(current, clone);
 }
 
+/**
+ * Removes every secret-bearing path from an incoming update.
+ *
+ * Config import accepts bundles produced by another instance, so this must drop *all* secret values
+ * (masked placeholders and raw strings alike): an imported template can never overwrite the real
+ * credentials already stored on this deployment. Credentials stay Studio/env-owned.
+ */
+export function stripSecretsFromUpdate(
+  patch: DeepPartial<MiaRuntimeConfig>,
+): DeepPartial<MiaRuntimeConfig> {
+  const clone = structuredClone(patch) as Record<string, unknown>;
+  for (const secretPath of SECRET_PATHS) deletePath(clone, secretPath);
+  return clone as DeepPartial<MiaRuntimeConfig>;
+}
+
 /* -------------------------------------------------------------------------------------------------
  * Loader / secret / sanitizer
  * ------------------------------------------------------------------------------------------------ */

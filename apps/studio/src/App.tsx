@@ -4,6 +4,7 @@ import {
   BookOpen,
   Bot,
   Database,
+  FlaskConical,
   Moon,
   Plug,
   Sparkles,
@@ -18,6 +19,7 @@ import { IntegrationsPanel } from './components/IntegrationsPanel.js';
 import { KnowledgePanel } from './components/KnowledgePanel.js';
 import { LeadsPanel } from './components/LeadsPanel.js';
 import { ModelsPanel } from './components/ModelsPanel.js';
+import { SimulatorPanel } from './components/SimulatorPanel.js';
 import { Badge, Button, ErrorNote, Spinner, StatusPill, cn } from './components/ui.js';
 
 interface NavItem {
@@ -28,6 +30,7 @@ interface NavItem {
 
 const NAV: NavItem[] = [
   { id: 'demo', label: 'Live Demo', icon: Sparkles },
+  { id: 'simulator', label: 'Simulator', icon: FlaskConical },
   { id: 'models', label: 'Models & BYOK', icon: Bot },
   { id: 'knowledge', label: 'Knowledge', icon: BookOpen },
   { id: 'integrations', label: 'Integrations', icon: Plug },
@@ -109,6 +112,8 @@ export function App() {
     switch (tab) {
       case 'demo':
         return <DemoPanel config={config} onSaved={onSaved} />;
+      case 'simulator':
+        return <SimulatorPanel config={config} />;
       case 'models':
         return <ModelsPanel config={config} onSaved={onSaved} />;
       case 'knowledge':

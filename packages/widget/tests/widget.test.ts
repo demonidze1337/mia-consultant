@@ -735,6 +735,113 @@ describe('interactive lead form & card', () => {
   });
 });
 
+describe('lead time-slot chips (v1.0)', () => {
+  it('renders 1-click pills, fills preferred_time and submits the selection', async () => {
+    const actions: Array<Record<string, unknown>> = [];
+    const { widget } = await mount(
+      baseHandler({
+        leadAction: (body) => {
+          actions.push(body);
+          return { ok: true, result: { ok: true }, activeLead: null };
+        },
+      }),
+      { 'time-slots': '["Mon 10:00","Mon 14:00","Tue 09:00"]' },
+    );
+    const root = shadow(widget);
+    expect(widget.getConfig().timeSlots).toEqual(['Mon 10:00', 'Mon 14:00', 'Tue 09:00']);
+
+    buttons(root, '[data-action="open-lead-form"]')[0]?.click();
+    expect(root.querySelector('.mia-time-slots')?.classList.contains('mia-hidden')).toBe(false);
+    const pills = buttons(root, '.mia-time-slots button[data-action="time-slot"]');
+    expect(pills.map((pill) => pill.textContent)).toEqual(['Mon 10:00', 'Mon 14:00', 'Tue 09:00']);
+
+    const field = root.querySelector<HTMLInputElement>('input[name="preferred_time"]')!;
+    expect(field.value).toBe('');
+    pills[1]!.click();
+    expect(field.value).toBe('Mon 14:00');
+    expect(pills[1]!.getAttribute('aria-pressed')).toBe('true');
+    expect(pills[0]!.getAttribute('aria-pressed')).toBe('false');
+
+    root.querySelector<HTMLInputElement>('input[name="name"]')!.value = 'Anna';
+    root.querySelector<HTMLInputElement>('input[name="phone"]')!.value = '+7 999 123 45 67';
+    root.querySelector<HTMLTextAreaElement>('textarea[name="request_summary"]')!.value = 'Ceramic mug set';
+    root
+      .querySelector<HTMLFormElement>('.mia-lead-form')!
+      .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+    await vi.waitFor(() => expect(actions).toHaveLength(1));
+    expect(actions[0]).toMatchObject({
+      action: 'submit_lead',
+      preferred_time: 'Mon 14:00',
+      request_summary: 'Ceramic mug set',
+    });
+
+    // A successful submit clears the fields and releases the pills.
+    await vi.waitFor(() => expect(field.value).toBe(''));
+    expect(pills[1]!.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('toggles the active pill off and accepts comma-separated attributes', async () => {
+    const { widget } = await mount(baseHandler(), {
+      'time-slots': 'Today 18:00, Tomorrow 09:00 ,, ',
+    });
+    expect(widget.getConfig().timeSlots).toEqual(['Today 18:00', 'Tomorrow 09:00']);
+
+    const root = shadow(widget);
+    buttons(root, '[data-action="open-lead-form"]')[0]?.click();
+    const pill = buttons(root, '.mia-time-slots button[data-action="time-slot"]')[0]!;
+    const field = root.querySelector<HTMLInputElement>('input[name="preferred_time"]')!;
+
+    pill.click();
+    expect(field.value).toBe('Today 18:00');
+    expect(pill.getAttribute('aria-pressed')).toBe('true');
+
+    // Clicking the active pill clears the manual field.
+    pill.click();
+    expect(field.value).toBe('');
+    expect(pill.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('updates pills live via setConfig/attribute and never injects HTML', async () => {
+    const { widget } = await mount(baseHandler());
+    const root = shadow(widget);
+    expect(root.querySelector('.mia-time-slots')?.classList.contains('mia-hidden')).toBe(true);
+
+    widget.setConfig({
+      timeSlots: [
+        'A',
+        '<img src=x onerror="alert(1)">',
+        '',
+        7 as unknown as string,
+        'A',
+        'B',
+        'C',
+        'D',
+        'E',
+        'F',
+        'G',
+      ],
+    });
+    await vi.waitFor(() => expect(buttons(root, '.mia-time-slots button')).toHaveLength(8));
+    const xss = buttons(root, '.mia-time-slots button')[1]!;
+    expect(xss.textContent).toBe('<img src=x onerror="alert(1)">');
+    expect(xss.querySelector('img')).toBeNull();
+    expect(root.querySelector('.mia-time-slots img')).toBeNull();
+    expect(widget.getConfig().timeSlots).toHaveLength(8);
+
+    widget.setAttribute('time-slots', '["Wed 12:00"]');
+    await vi.waitFor(() => expect(widget.getConfig().timeSlots).toEqual(['Wed 12:00']));
+    expect(buttons(root, '.mia-time-slots button').map((pill) => pill.textContent)).toEqual([
+      'Wed 12:00',
+    ]);
+
+    widget.setAttribute('time-slots', '');
+    await vi.waitFor(() =>
+      expect(root.querySelector('.mia-time-slots')?.classList.contains('mia-hidden')).toBe(true),
+    );
+  });
+});
+
 describe('attributes and public methods', () => {
   it('applies initial attributes and supports open/close/toggle/setConfig/resetSession', async () => {
     const sessionCalls: number[] = [];

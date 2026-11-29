@@ -73,6 +73,8 @@ export interface CreateMiaAppOptions {
   storage?: MiaStorage;
   llmClient?: LLMClient;
   llmTester?: StudioRouterOptions['llmTester'];
+  /** Inject a fake fetch (Ollama discovery in Studio) for tests. */
+  fetchFn?: typeof fetch;
   dispatcher?: LeadSinkDispatcher;
   transportFactory?: SmtpTransportFactory;
   rateLimiter?: IpRateLimiter;
@@ -282,6 +284,10 @@ export async function createMiaApp(options: CreateMiaAppOptions = {}): Promise<M
     },
     getDispatcher,
     ...(options.llmTester ? { llmTester: options.llmTester } : {}),
+    llm,
+    persona,
+    validationLimits,
+    ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
     studioAdminToken: env.MIA_STUDIO_ADMIN_TOKEN,
     envFlags: studioEnvFlags,
     nowMs: now,

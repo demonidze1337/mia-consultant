@@ -94,6 +94,36 @@ function parseQuickReplies(raw: string | null): string[] {
     .slice(0, 8);
 }
 
+const MAX_TIME_SLOTS = 8;
+const MAX_TIME_SLOT_CHARS = 40;
+
+/** Normalises time-slot chips: strings only, trimmed, deduped, capped and length-limited. */
+function normalizeTimeSlots(items: readonly unknown[]): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (typeof item !== 'string') continue;
+    const slot = item.trim().slice(0, MAX_TIME_SLOT_CHARS);
+    if (slot === '' || seen.has(slot)) continue;
+    seen.add(slot);
+    result.push(slot);
+    if (result.length >= MAX_TIME_SLOTS) break;
+  }
+  return result;
+}
+
+/** Accepts a JSON array (`["Mon 10:00", "Mon 14:00"]`) or a comma-separated attribute value. */
+function parseTimeSlots(raw: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) return normalizeTimeSlots(parsed);
+  } catch {
+    // Fall through to the comma-separated form.
+  }
+  return normalizeTimeSlots(raw.split(','));
+}
+
 function stringValue(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
@@ -144,6 +174,7 @@ export class MiaChatWidget extends HTMLElement {
       'position',
       'lang',
       'quick-replies',
+      'time-slots',
       'open',
     ];
   }
@@ -159,6 +190,7 @@ export class MiaChatWidget extends HTMLElement {
   private readonly subtitleEl: HTMLElement;
   private readonly messagesEl: HTMLElement;
   private readonly quickEl: HTMLElement;
+  private readonly timeSlotEl: HTMLElement;
   private readonly typingEl: HTMLElement;
   private readonly inputEl: HTMLTextAreaElement;
   private readonly sendEl: HTMLButtonElement;
@@ -207,6 +239,7 @@ export class MiaChatWidget extends HTMLElement {
       position: 'bottom-right',
       lang: 'en',
       quickReplies: [],
+      timeSlots: [],
       open: false,
     };
 
@@ -263,6 +296,9 @@ export class MiaChatWidget extends HTMLElement {
       'preferred_time',
       'text',
     );
+    this.timeSlotEl = element('div', 'mia-time-slots mia-hidden');
+    this.timeSlotEl.dataset.role = 'time-slots';
+    this.leadFormEl.appendChild(this.timeSlotEl);
     this.leadFields['comment'] = this.addField(this.leadFormEl, 'comment', 'comment', 'textarea');
     this.leadErrorEl = element('div', 'mia-form-error');
     this.leadFormEl.appendChild(this.leadErrorEl);
@@ -383,6 +419,9 @@ export class MiaChatWidget extends HTMLElement {
       quickReplies: Array.isArray(partial.quickReplies)
         ? partial.quickReplies.map((item) => String(item).trim()).filter(Boolean).slice(0, 8)
         : previous.quickReplies,
+      timeSlots: Array.isArray(partial.timeSlots)
+        ? normalizeTimeSlots(partial.timeSlots)
+        : (previous.timeSlots ?? []),
     };
     next.lang = normalizeWidgetLanguage(next.lang);
     next.widgetId = next.widgetId.trim() || 'default';
@@ -418,7 +457,11 @@ export class MiaChatWidget extends HTMLElement {
   }
 
   getConfig(): Readonly<MiaWidgetConfig> {
-    return { ...this.config, quickReplies: [...this.config.quickReplies] };
+    return {
+      ...this.config,
+      quickReplies: [...this.config.quickReplies],
+      timeSlots: [...(this.config.timeSlots ?? [])],
+    };
   }
 
   /* ------------------------------- lifecycle ------------------------------- */
@@ -481,6 +524,9 @@ export class MiaChatWidget extends HTMLElement {
       case 'quick-replies':
         patch.quickReplies = parseQuickReplies(newValue);
         break;
+      case 'time-slots':
+        patch.timeSlots = parseTimeSlots(newValue);
+        break;
       case 'open':
         patch.open = newValue !== null;
         break;
@@ -514,6 +560,7 @@ export class MiaChatWidget extends HTMLElement {
         position: this.getAttribute('position') === 'bottom-left' ? 'bottom-left' : 'bottom-right',
         lang,
         quickReplies: parseQuickReplies(this.getAttribute('quick-replies')),
+        timeSlots: parseTimeSlots(this.getAttribute('time-slots')),
         open: false,
       },
     };
@@ -616,6 +663,9 @@ export class MiaChatWidget extends HTMLElement {
       case 'quick-reply':
         if (trigger.dataset.value) void this.sendMessage(trigger.dataset.value);
         return;
+      case 'time-slot':
+        this.selectTimeSlot(trigger.dataset.value ?? '');
+        return;
       case 'citation': {
         this.toggleCitationExcerpt(trigger);
         return;
@@ -663,6 +713,7 @@ export class MiaChatWidget extends HTMLElement {
       if (key && this.labels[key]) node.textContent = this.labels[key];
     }
     this.renderQuickReplies();
+    this.renderTimeSlots();
   }
 
   private autoGrow(): void {
@@ -1182,6 +1233,46 @@ export class MiaChatWidget extends HTMLElement {
     }
   }
 
+  /** Renders the 1-click preferred-time pills inside the lead mini-form. */
+  private renderTimeSlots(): void {
+    const slots = this.config.timeSlots ?? [];
+    this.timeSlotEl.replaceChildren();
+    this.timeSlotEl.setAttribute('role', 'group');
+    this.timeSlotEl.setAttribute('aria-label', this.labels.preferredTime);
+    if (slots.length === 0) {
+      this.timeSlotEl.classList.add('mia-hidden');
+      return;
+    }
+    this.timeSlotEl.classList.remove('mia-hidden');
+    for (const slot of slots) {
+      const button = element('button', 'mia-time-slot', slot);
+      button.type = 'button';
+      button.dataset.action = 'time-slot';
+      button.dataset.value = slot;
+      button.setAttribute('aria-pressed', 'false');
+      this.timeSlotEl.appendChild(button);
+    }
+    this.syncTimeSlotSelection();
+  }
+
+  /** Keeps pill pressed states in sync with the (manually editable) preferred-time field. */
+  private syncTimeSlotSelection(): void {
+    const selected = this.leadFields['preferred_time']?.value.trim() ?? '';
+    for (const button of this.timeSlotEl.querySelectorAll<HTMLButtonElement>('button[data-action="time-slot"]')) {
+      const pressed = selected !== '' && button.dataset.value === selected;
+      button.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+    }
+  }
+
+  private selectTimeSlot(slot: string): void {
+    const value = slot.trim().slice(0, MAX_TIME_SLOT_CHARS);
+    const field = this.leadFields['preferred_time'];
+    if (!field || value === '') return;
+    // 1-click select; clicking the active pill again clears the choice so typing still works.
+    field.value = field.value.trim() === value ? '' : value;
+    this.syncTimeSlotSelection();
+  }
+
   private toggleCitationExcerpt(button: HTMLElement): void {
     const messageId = button.dataset.messageId;
     const index = Number(button.dataset.citationIndex);
@@ -1238,6 +1329,7 @@ export class MiaChatWidget extends HTMLElement {
     this.leadFormEl.classList.remove('mia-hidden');
     this.leadErrorEl.textContent = '';
     this.quickEl.classList.add('mia-hidden');
+    this.syncTimeSlotSelection();
     this.leadFields['name']?.focus();
   }
 
@@ -1269,6 +1361,7 @@ export class MiaChatWidget extends HTMLElement {
     const ok = await this.runLeadAction('submit_lead', payload, this.leadErrorEl);
     if (ok) {
       for (const field of Object.values(this.leadFields)) field.value = '';
+      this.syncTimeSlotSelection();
     }
   }
 

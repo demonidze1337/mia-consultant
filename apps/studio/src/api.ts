@@ -1,11 +1,14 @@
 import type {
   Citation,
   ConfigPatch,
+  ExportedConfigBundle,
   KnowledgeFile,
   KnowledgeListResponse,
   LlmPatch,
   LlmTestResult,
+  OllamaDiscoveryResponse,
   OverviewResponse,
+  SimulationResponse,
   SinkConnectionResult,
   StudioConfig,
 } from './api-types.js';
@@ -118,4 +121,28 @@ export const api = {
     }),
 
   getOverview: () => request<OverviewResponse>('/api/studio/overview'),
+
+  discoverOllama: (baseUrl?: string) =>
+    request<OllamaDiscoveryResponse>(
+      baseUrl && baseUrl.trim() !== ''
+        ? `/api/studio/ollama/models?baseUrl=${encodeURIComponent(baseUrl.trim())}`
+        : '/api/studio/ollama/models',
+    ),
+
+  simulate: (messages: string[], langHint?: string) =>
+    request<SimulationResponse>('/api/studio/simulate', {
+      method: 'POST',
+      body: JSON.stringify({
+        messages,
+        ...(langHint && langHint.trim() !== '' ? { langHint: langHint.trim() } : {}),
+      }),
+    }),
+
+  exportConfig: () => request<ExportedConfigBundle>('/api/studio/config/export'),
+
+  importConfig: (bundle: unknown) =>
+    request<StudioConfig>('/api/studio/config/import', {
+      method: 'POST',
+      body: JSON.stringify(bundle),
+    }),
 };

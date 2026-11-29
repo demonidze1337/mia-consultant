@@ -1,11 +1,31 @@
-import { useEffect, useState } from 'react';
-import { Bot, Cloud, Cpu, Save, Sparkles, TestTube2, Zap } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  Bot,
+  Cloud,
+  Cpu,
+  Download,
+  FileText,
+  HardDrive,
+  RefreshCw,
+  Save,
+  Sparkles,
+  TestTube2,
+  Upload,
+  Zap,
+} from 'lucide-react';
 import { api } from '../api.js';
-import type { LlmPatch, ProviderId, StudioConfig, PresetId } from '../api-types.js';
+import type {
+  LlmPatch,
+  OllamaDiscoveryResponse,
+  ProviderId,
+  StudioConfig,
+  PresetId,
+} from '../api-types.js';
 import {
   Badge,
   Button,
   Card,
+  CopyButton,
   ErrorNote,
   Field,
   PageHeader,
@@ -63,6 +83,39 @@ function draftFrom(config: StudioConfig): LlmDraft {
   };
 }
 
+function formatBytes(value: number | undefined): string {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) return '';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
+  let size = value;
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+  return `${size >= 10 || unit === 0 ? Math.round(size) : size.toFixed(1)} ${units[unit]}`;
+}
+
+/** Discovery hits `/api/tags`; the OpenAI-compatible client needs the `/v1` suffix. */
+function ollamaV1Base(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/u, '');
+  if (trimmed === '') return 'http://localhost:11434/v1';
+  return /\/v1$/u.test(trimmed) ? trimmed : `${trimmed}/v1`;
+}
+
+function downloadJson(data: unknown, filename: string): void {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+const MAX_IMPORT_BYTES = 1_000_000;
+
 export function ModelsPanel({
   config,
   onSaved,
@@ -76,9 +129,18 @@ export function ModelsPanel({
   const [result, setResult] = useState<{ ok: boolean; message: string; latencyMs: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
+  const [ollamaBase, setOllamaBase] = useState(config.llm.baseUrl);
+  const [discovery, setDiscovery] = useState<OllamaDiscoveryResponse | null>(null);
+  const [discovering, setDiscovering] = useState(false);
+  const [discoveryError, setDiscoveryError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [configNote, setConfigNote] = useState<{ ok: boolean; message: string } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setDraft((current) => ({ ...draftFrom(config), apiKey: current.apiKey }));
+    setOllamaBase(config.llm.baseUrl);
   }, [config]);
 
   const patch = (value: Partial<LlmDraft>): void => {
@@ -142,6 +204,87 @@ export function ModelsPanel({
       setError(caught instanceof Error ? caught.message : 'LLM test failed.');
     } finally {
       setTesting(false);
+    }
+  };
+
+  const scanOllama = async (base: string): Promise<void> => {
+    setDiscovering(true);
+    setDiscoveryError(null);
+    try {
+      setDiscovery(await api.discoverOllama(base));
+    } catch (caught) {
+      setDiscovery(null);
+      setDiscoveryError(
+        caught instanceof Error ? caught.message : 'Could not scan the Ollama server.',
+      );
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
+  // Auto-discovery on first open for local providers: an offline Ollama only means an empty card.
+  useEffect(() => {
+    if (config.llm.provider === 'ollama' || config.llm.provider === 'llamacpp') {
+      void scanOllama(config.llm.baseUrl);
+    }
+    // Mount-only: subsequent scans are explicit button clicks.
+  }, []);
+
+  const useOllamaModel = (modelName: string): void => {
+    const baseUrl = ollamaV1Base(discovery?.baseUrl ?? ollamaBase);
+    patch({ provider: 'ollama', baseUrl, model: modelName });
+    setOllamaBase(baseUrl);
+    setSaved(`Selected ${modelName}. Save to apply it to the live engine.`);
+  };
+
+  const exportConfig = async (): Promise<void> => {
+    setExporting(true);
+    setConfigNote(null);
+    try {
+      const bundle = await api.exportConfig();
+      const stamp = bundle.exportedAt.slice(0, 10);
+      downloadJson(bundle, `mia-config-${stamp === '' ? 'export' : stamp}.json`);
+      setConfigNote({
+        ok: true,
+        message: 'Sanitized bundle downloaded. Secrets are never included.',
+      });
+    } catch (caught) {
+      setConfigNote({
+        ok: false,
+        message: caught instanceof Error ? caught.message : 'Could not export the configuration.',
+      });
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const importConfigFile = async (file: File): Promise<void> => {
+    setImporting(true);
+    setConfigNote(null);
+    try {
+      if (file.size > MAX_IMPORT_BYTES) {
+        throw new Error('That file is too large for a config bundle (max 1 MB).');
+      }
+      const text = await file.text();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text) as unknown;
+      } catch {
+        throw new Error('The selected file is not valid JSON.');
+      }
+      const updated = await api.importConfig(parsed);
+      onSaved(updated);
+      setConfigNote({
+        ok: true,
+        message: 'Configuration imported and applied. Saved API keys and tokens were preserved.',
+      });
+    } catch (caught) {
+      setConfigNote({
+        ok: false,
+        message: caught instanceof Error ? caught.message : 'Could not import the configuration.',
+      });
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -295,6 +438,162 @@ export function ModelsPanel({
           <p className="mt-4 text-[11px] leading-relaxed text-slate-400">
             Local models never leave your machine. Cloud BYOK keys are stored server-side in SQLite and masked in
             every Studio response.
+          </p>
+        </Card>
+      </div>
+
+      <div className="mt-4 grid gap-4 lg:grid-cols-2">
+        <Card className="p-5" delay={0.1}>
+          <SectionTitle hint="http(s) · 3s timeout">
+            <span className="inline-flex items-center gap-2">
+              <HardDrive className="h-4 w-4" /> Ollama local models
+            </span>
+          </SectionTitle>
+          <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+            Scans <code className="rounded bg-slate-100 px-1 dark:bg-slate-800">/api/tags</code> on
+            your Ollama server — nothing is sent to the cloud.
+          </p>
+          <div className="mt-3 flex flex-wrap items-end gap-2">
+            <Field label="Ollama base URL" className="min-w-[220px] flex-1">
+              <TextInput
+                value={ollamaBase}
+                onChange={(event) => setOllamaBase(event.target.value)}
+                placeholder="http://localhost:11434/v1"
+              />
+            </Field>
+            <Button variant="secondary" onClick={() => void scanOllama(ollamaBase)} loading={discovering}>
+              <RefreshCw className="h-4 w-4" /> Scan
+            </Button>
+          </div>
+
+          <div className="mt-3 space-y-2">
+            <ErrorNote message={discoveryError} />
+            {discovering && !discovery ? (
+              <p className="text-xs text-slate-400">Looking for a local Ollama server…</p>
+            ) : null}
+            {discovery && !discovery.reachable ? (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 dark:border-amber-900/60 dark:bg-amber-950/30">
+                <StatusPill ok={false}>Ollama not reachable</StatusPill>
+                <p className="mt-2 text-xs text-amber-800 dark:text-amber-200">{discovery.error}</p>
+                <p className="mt-1 text-[11px] text-amber-700/80 dark:text-amber-300/80">
+                  Start it with{' '}
+                  <code className="rounded bg-amber-100 px-1 dark:bg-amber-900/60">ollama serve</code>,
+                  then scan again.
+                </p>
+              </div>
+            ) : null}
+            {discovery && discovery.reachable && discovery.models.length === 0 ? (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 dark:border-slate-700 dark:bg-slate-950/40">
+                <StatusPill ok>Ollama online</StatusPill>
+                <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+                  No models downloaded yet. Pull one first:{' '}
+                  <code className="rounded bg-slate-200 px-1 dark:bg-slate-800">
+                    ollama pull qwen3.5:4b
+                  </code>
+                </p>
+              </div>
+            ) : null}
+            {discovery && discovery.reachable && discovery.models.length > 0 ? (
+              <div>
+                <div className="mb-2 flex items-center justify-between">
+                  <StatusPill ok>Ollama online</StatusPill>
+                  <span className="text-[11px] text-slate-400">
+                    {discovery.models.length} model{discovery.models.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+                <ul className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                  {discovery.models.map((model) => (
+                    <li
+                      key={model.name}
+                      className="rounded-xl border border-slate-200 bg-white/60 p-2.5 dark:border-slate-800 dark:bg-slate-950/30"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="truncate font-mono text-xs font-semibold text-slate-800 dark:text-slate-100">
+                            {model.name}
+                          </p>
+                          <p className="mt-0.5 text-[11px] text-slate-400">
+                            {[model.parameterSize, model.quantization, formatBytes(model.sizeBytes)]
+                              .filter((value) => value !== undefined && value !== '')
+                              .join(' · ') || 'local model'}
+                          </p>
+                        </div>
+                        <Button
+                          variant="secondary"
+                          className="px-2.5 py-1 text-xs"
+                          onClick={() => useOllamaModel(model.name)}
+                        >
+                          Use
+                        </Button>
+                      </div>
+                      <div className="mt-1.5 flex items-center justify-between gap-2">
+                        <code className="min-w-0 truncate rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10.5px] text-slate-500 dark:bg-slate-800 dark:text-slate-300">
+                          ollama pull {model.name}
+                        </code>
+                        <CopyButton text={`ollama pull ${model.name}`} label="Copy" />
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            {!discovery && !discovering && !discoveryError ? (
+              <p className="text-xs text-slate-400">
+                Scan to list models already downloaded on this machine.
+              </p>
+            ) : null}
+          </div>
+        </Card>
+
+        <Card className="p-5" delay={0.12}>
+          <SectionTitle hint="JSON · secrets-safe">
+            <span className="inline-flex items-center gap-2">
+              <FileText className="h-4 w-4" /> Configuration template
+            </span>
+          </SectionTitle>
+          <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+            Export a sanitized bundle for another machine, a repo or the open-source template. Import
+            applies persona, widget, model and limit settings — saved API keys and tokens are never
+            overwritten.
+          </p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <Button variant="secondary" onClick={() => void exportConfig()} loading={exporting}>
+              <Download className="h-4 w-4" /> Export JSON
+            </Button>
+            <Button
+              variant="secondary"
+              onClick={() => fileInputRef.current?.click()}
+              loading={importing}
+            >
+              <Upload className="h-4 w-4" /> Import JSON
+            </Button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="application/json,.json"
+              className="hidden"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (file) void importConfigFile(file);
+              }}
+            />
+          </div>
+          <div className="mt-3 space-y-2">
+            {configNote ? (
+              configNote.ok ? (
+                <SuccessNote message={configNote.message} />
+              ) : (
+                <ErrorNote message={configNote.message} />
+              )
+            ) : null}
+          </div>
+          <p className="mt-3 text-[11px] leading-relaxed text-slate-400">
+            Bundle format:{' '}
+            <code className="rounded bg-slate-100 px-1 dark:bg-slate-800">
+              {'{ schemaVersion: 1, exportedAt, config }'}
+            </code>{' '}
+            · a bare config patch is accepted too.
           </p>
         </Card>
       </div>

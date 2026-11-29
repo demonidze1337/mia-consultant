@@ -11,6 +11,7 @@ export interface MiaWidgetConfig {
   position: WidgetPosition;
   lang: string;
   quickReplies: string[];
+  timeSlots?: string[];
   open: boolean;
 }
 

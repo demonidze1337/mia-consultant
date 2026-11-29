@@ -12,33 +12,97 @@
  *    `onConfigChanged` live reload, strict knowledge path confinement + extension allowlist, and
  *    sanitized DTOs only.
  * 5. Extras: file size limits, no-store responses, live BM25 search, and per-sink connection tests.
+ *
+ * v1.0 Studio upgrades:
+ * - Ollama discovery probes `<origin>/api/tags` with a hard 3s timeout and always answers with a DTO
+ *   (`reachable: false` + clean error instead of a 500 when Ollama is down).
+ * - The Dialog Simulator runs the *real* engine against a throwaway `:memory:` storage, a dry-run
+ *   lead sink and the live model/knowledge so Studio can replay scenarios without touching CRM data.
+ * - Config export redacts every secret preview; import strips all secret paths so a shared template
+ *   can never overwrite real credentials.
  */
 
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises';
 import type { Dirent } from 'node:fs';
 import path from 'node:path';
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
-import { createLLMClient } from '@mia/core';
+import { MiaEngine, MiaStorage, createLLMClient } from '@mia/core';
 import type {
+  BusinessPersonaConfig,
   KnowledgeBase,
+  KnowledgeCitation,
+  LLMClient,
   LLMConfig,
   LLMConnectionTestResult,
-  MiaStorage,
+  SinkDispatchResult,
+  SupportedLanguage,
+  ValidationLimitsConfig,
 } from '@mia/core';
 import type { LeadSinkDispatcher } from '@mia/integrations';
-import type { MiaRuntimeConfig, StudioOverviewStats } from './types.js';
+import type {
+  ExportedConfigBundle,
+  MiaRuntimeConfig,
+  OllamaDiscoveredModel,
+  OllamaDiscoveryResponse,
+  SecretStatus,
+  SimulationResponse,
+  SimulationToolTrace,
+  SimulationTurnTrace,
+  StudioOverviewStats,
+  StudioSanitizedConfig,
+} from './types.js';
 import {
   mergeConfigUpdate,
   persistRuntimeConfig,
   sanitizeConfigForStudio,
+  stripSecretsFromUpdate,
   type DeepPartial,
   type StudioEnvFlags,
 } from './config.js';
 
 const MAX_KNOWLEDGE_FILE_BYTES = 2_000_000;
 const ALLOWED_KNOWLEDGE_EXTENSIONS = new Set(['.md', '.txt', '.json']);
+
+/** Hard cap for Studio JSON bodies (simulation transcripts, imported config bundles). */
+const MAX_STUDIO_JSON_BYTES = 256_000;
+const OLLAMA_TIMEOUT_MS = 3_000;
+const DEFAULT_OLLAMA_BASE_URL = 'http://localhost:11434';
+const MAX_SIMULATION_TURNS = 10;
+const MAX_SIMULATION_MESSAGE_CHARS = 4_000;
+const MAX_SIMULATION_TOOL_TRACES = 20;
+
+const OLLAMA_TAG_ENTRY_SCHEMA = z.object({
+  name: z.string().max(200).optional(),
+  model: z.string().max(200).optional(),
+  size: z.number().min(0).max(10_000_000_000_000).optional(),
+  modified_at: z.string().max(100).optional(),
+  details: z
+    .object({
+      parameter_size: z.string().max(60).optional(),
+      quantization_level: z.string().max(60).optional(),
+    })
+    .optional(),
+});
+
+const OLLAMA_TAGS_PAYLOAD_SCHEMA = z.object({
+  models: z.array(z.unknown()).max(1_000).optional(),
+});
+
+const SimulationSchema = z.object({
+  messages: z
+    .array(z.string().trim().min(1).max(MAX_SIMULATION_MESSAGE_CHARS))
+    .min(1)
+    .max(MAX_SIMULATION_TURNS),
+  langHint: z
+    .string()
+    .trim()
+    .min(2)
+    .max(35)
+    .regex(/^[A-Za-z][A-Za-z0-9_-]*$/u, 'langHint must be a language tag such as "en" or "pt-BR".')
+    .optional(),
+});
 
 const SecretInputSchema = z.union([
   z.string().max(20_000),
@@ -203,10 +267,18 @@ export interface StudioRouterOptions {
   getConfig: () => MiaRuntimeConfig;
   onConfigChanged: (config: MiaRuntimeConfig) => void | Promise<void>;
   getDispatcher: () => LeadSinkDispatcher | null;
+  /** Live LLM client (reloadable proxy) used by the sandboxed simulator. */
+  llm: LLMClient;
+  /** Live persona object, mutated in place when Studio saves configuration. */
+  persona: BusinessPersonaConfig;
+  /** Live validation limits object, mutated in place when Studio saves configuration. */
+  validationLimits: ValidationLimitsConfig;
   studioAdminToken?: string;
   envFlags?: StudioEnvFlags;
   /** Inject a fake LLM tester in tests. */
   llmTester?: (config: LLMConfig) => Promise<LLMConnectionTestResult>;
+  /** Inject a fake fetch (Ollama discovery) in tests. */
+  fetchFn?: typeof fetch;
   nowMs?: () => number;
 }
 
@@ -300,6 +372,256 @@ function noStore(c: Context): void {
   c.header('Cache-Control', 'no-store');
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Reads a JSON body with a hard size cap so Studio endpoints cannot be used as a memory sink. */
+async function readLimitedJson(
+  c: Context,
+  maxBytes: number,
+): Promise<{ ok: true; value: unknown } | { ok: false; status: 400 | 413; message: string }> {
+  const declaredLength = Number(c.req.header('content-length') ?? '');
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    return { ok: false, status: 413, message: 'Request body is too large.' };
+  }
+
+  let raw: string;
+  try {
+    raw = await c.req.text();
+  } catch {
+    return { ok: false, status: 400, message: 'Request body could not be read.' };
+  }
+  if (raw.length > maxBytes) {
+    return { ok: false, status: 413, message: 'Request body is too large.' };
+  }
+
+  try {
+    return { ok: true, value: JSON.parse(raw) as unknown };
+  } catch {
+    return { ok: false, status: 400, message: 'Request body must be valid JSON.' };
+  }
+}
+
+/* -------------------------------------------------------------------------------------------------
+ * Ollama discovery
+ * ------------------------------------------------------------------------------------------------ */
+
+/** Accepts only `http(s)` URLs and normalises them to the server origin (drops `/v1`). */
+function normalizeOllamaBaseUrl(raw: string): { baseUrl: string; apiTagsUrl: string } | null {
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  // `origin` drops credentials, paths (`/v1`), query strings and fragments — Ollama serves
+  // `/api/tags` at the server root. Credentials are never echoed back in the response DTO.
+  return { baseUrl: url.origin, apiTagsUrl: `${url.origin}/api/tags` };
+}
+
+function defaultOllamaBaseUrl(config: MiaRuntimeConfig): string {
+  if (config.llm.provider === 'ollama' || config.llm.provider === 'llamacpp') {
+    const configured = config.llm.baseUrl?.trim() ?? '';
+    if (configured !== '') return configured;
+  }
+  return DEFAULT_OLLAMA_BASE_URL;
+}
+
+function mapOllamaModels(payload: unknown): OllamaDiscoveredModel[] | null {
+  const parsed = OLLAMA_TAGS_PAYLOAD_SCHEMA.safeParse(payload);
+  if (!parsed.success) return null;
+
+  const byName = new Map<string, OllamaDiscoveredModel>();
+  for (const entry of parsed.data.models ?? []) {
+    const candidate = OLLAMA_TAG_ENTRY_SCHEMA.safeParse(entry);
+    if (!candidate.success) continue;
+    const name = (candidate.data.name ?? candidate.data.model ?? '').trim();
+    if (name === '' || byName.has(name)) continue;
+
+    const size = candidate.data.size;
+    byName.set(name, {
+      name,
+      ...(typeof size === 'number' && Number.isFinite(size) ? { sizeBytes: Math.trunc(size) } : {}),
+      ...(candidate.data.modified_at ? { modifiedAt: candidate.data.modified_at } : {}),
+      ...(candidate.data.details?.parameter_size
+        ? { parameterSize: candidate.data.details.parameter_size }
+        : {}),
+      ...(candidate.data.details?.quantization_level
+        ? { quantization: candidate.data.details.quantization_level }
+        : {}),
+    });
+  }
+  return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Clean, non-leaking message: never echoes upstream exceptions or stack traces. */
+function describeOllamaFailure(error: unknown, baseUrl: string): string {
+  const name = isRecord(error) ? error['name'] : undefined;
+  if (name === 'TimeoutError' || name === 'AbortError') {
+    return `Ollama did not answer within ${OLLAMA_TIMEOUT_MS} ms at ${baseUrl}.`;
+  }
+  return `Could not reach Ollama at ${baseUrl}. Start it with "ollama serve" and try again.`;
+}
+
+/* -------------------------------------------------------------------------------------------------
+ * Config export / import
+ * ------------------------------------------------------------------------------------------------ */
+
+function redactSecretStatus(status: SecretStatus): SecretStatus {
+  // Keep only the "is it configured" bit: previews contain the last characters of real secrets.
+  return { configured: status.configured, preview: '' };
+}
+
+/** Drops `user:pass@` userinfo — a base URL must never smuggle credentials into an export. */
+function stripUrlCredentials(value: string): string {
+  try {
+    const url = new URL(value);
+    if (url.username === '' && url.password === '') return value;
+    url.username = '';
+    url.password = '';
+    return url.toString();
+  } catch {
+    return value;
+  }
+}
+
+function toExportableConfig(sanitized: StudioSanitizedConfig): ExportedConfigBundle['config'] {
+  const integrations = sanitized.integrations;
+  return {
+    llm: {
+      ...sanitized.llm,
+      baseUrl: stripUrlCredentials(sanitized.llm.baseUrl),
+      apiKey: redactSecretStatus(sanitized.llm.apiKey),
+    },
+    persona: sanitized.persona,
+    widget: sanitized.widget,
+    buffer: sanitized.buffer,
+    validation: sanitized.validation,
+    integrations: {
+      amocrm: {
+        ...integrations.amocrm,
+        accessToken: redactSecretStatus(integrations.amocrm.accessToken),
+      },
+      bitrix24: {
+        ...integrations.bitrix24,
+        webhookUrl: redactSecretStatus(integrations.bitrix24.webhookUrl),
+      },
+      sheets: {
+        ...integrations.sheets,
+        accessToken: redactSecretStatus(integrations.sheets.accessToken),
+        privateKey: redactSecretStatus(integrations.sheets.privateKey),
+      },
+      telegram: {
+        ...integrations.telegram,
+        botToken: redactSecretStatus(integrations.telegram.botToken),
+      },
+      smtp: { ...integrations.smtp, pass: redactSecretStatus(integrations.smtp.pass) },
+      webhook: {
+        ...integrations.webhook,
+        secret: redactSecretStatus(integrations.webhook.secret),
+      },
+    },
+  };
+}
+
+type ExtractedConfigPatch =
+  | { ok: true; patch: DeepPartial<MiaRuntimeConfig> }
+  | { ok: false; message: string; issues?: Array<{ path: string; message: string }> };
+
+/** Accepts either an `ExportedConfigBundle` or a bare configuration patch. */
+function extractConfigPatch(body: unknown): ExtractedConfigPatch {
+  if (!isRecord(body)) {
+    return { ok: false, message: 'Import payload must be a JSON object.' };
+  }
+
+  let candidate: unknown = body;
+  if ('config' in body) {
+    if (!isRecord(body['config'])) {
+      return { ok: false, message: 'Import bundle "config" must be an object.' };
+    }
+    const version = body['schemaVersion'];
+    if (version !== undefined && version !== 1) {
+      return {
+        ok: false,
+        message: 'Unsupported config schemaVersion; expected 1.',
+      };
+    }
+    candidate = body['config'];
+  }
+
+  const parsed = ConfigPatchSchema.safeParse(candidate);
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((issue) => ({
+      path: issue.path.join('.'),
+      message: issue.message,
+    }));
+    const primary = issues[0];
+    return {
+      ok: false,
+      message: primary
+        ? `Invalid configuration bundle: ${primary.path === '' ? 'value' : primary.path} — ${primary.message}`
+        : 'Invalid configuration bundle.',
+      issues,
+    };
+  }
+  return { ok: true, patch: parsed.data as DeepPartial<MiaRuntimeConfig> };
+}
+
+/* -------------------------------------------------------------------------------------------------
+ * Simulation traces
+ * ------------------------------------------------------------------------------------------------ */
+
+interface PendingToolTrace {
+  name: string;
+  status: 'started' | 'completed' | 'failed';
+  summary?: string;
+}
+
+function finalizeToolTraces(states: readonly PendingToolTrace[]): SimulationToolTrace[] {
+  return states.slice(0, MAX_SIMULATION_TOOL_TRACES).map((state) => ({
+    name: state.name,
+    // A tool that never reported back (LLM error / abort mid-round) is a failure for the user.
+    status: state.status === 'completed' ? 'completed' : 'failed',
+    ...(state.status === 'started'
+      ? { summary: 'Interrupted before completion.' }
+      : state.summary
+        ? { summary: state.summary }
+        : {}),
+  }));
+}
+
+function mapSimulationCitations(
+  citations: readonly KnowledgeCitation[],
+): SimulationTurnTrace['citations'] {
+  const result: SimulationTurnTrace['citations'] = [];
+  const seen = new Set<string>();
+  for (const citation of citations) {
+    const key = `${citation.source}\u0000${citation.heading}\u0000${citation.chunkId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({
+      source: citation.source,
+      heading: citation.heading,
+      score: Number.isFinite(citation.score) ? Math.round(citation.score * 1e6) / 1e6 : 0,
+    });
+    if (result.length >= 8) break;
+  }
+  return result;
+}
+
+function mapSimulationLead(lead: ReturnType<MiaStorage['getActiveLead']>): SimulationTurnTrace['activeLead'] {
+  if (!lead) return null;
+  return {
+    id: lead.id,
+    status: lead.status,
+    name: lead.name,
+    phoneNormalized: lead.phoneNormalized,
+    requestSummary: lead.requestSummary,
+  };
+}
+
 export function createStudioRouter(options: StudioRouterOptions): Hono {
   const router = new Hono();
   const adminToken = options.studioAdminToken?.trim() ?? '';
@@ -357,6 +679,283 @@ export function createStudioRouter(options: StudioRouterOptions): Hono {
       );
     }
     return c.json(sanitizeConfigForStudio(merged, options.envFlags));
+  });
+
+  /*
+   * Sanitized export/import. The export intentionally redacts secret previews too, so a bundle can be
+   * committed to a repo or shared as a template without leaking credential fragments.
+   */
+  router.get('/config/export', (c) => {
+    const sanitized = sanitizeConfigForStudio(options.getConfig(), options.envFlags);
+    const now = options.nowMs ? options.nowMs() : Date.now();
+    const bundle: ExportedConfigBundle = {
+      schemaVersion: 1,
+      exportedAt: new Date(now).toISOString(),
+      config: toExportableConfig(sanitized),
+    };
+    c.header('Content-Disposition', 'attachment; filename="mia-config.json"');
+    return c.json(bundle);
+  });
+
+  router.post('/config/import', async (c) => {
+    const body = await readLimitedJson(c, MAX_STUDIO_JSON_BYTES);
+    if (!body.ok) return c.json({ error: 'invalid_body', message: body.message }, body.status);
+
+    const extracted = extractConfigPatch(body.value);
+    if (!extracted.ok) {
+      return c.json(
+        {
+          error: 'invalid_config',
+          message: extracted.message,
+          ...(extracted.issues ? { issues: extracted.issues } : {}),
+        },
+        400,
+      );
+    }
+
+    // Credentials are never part of an import: keep whatever is already configured on this instance.
+    const merged = mergeConfigUpdate(options.getConfig(), stripSecretsFromUpdate(extracted.patch));
+    persistRuntimeConfig(options.storage, merged);
+    try {
+      await options.onConfigChanged(merged);
+    } catch (error) {
+      return c.json(
+        {
+          error: 'reload_failed',
+          message:
+            error instanceof Error
+              ? error.message
+              : 'Configuration was imported but could not be applied.',
+        },
+        500,
+      );
+    }
+    return c.json(sanitizeConfigForStudio(merged, options.envFlags));
+  });
+
+  router.get('/ollama/models', async (c) => {
+    const requested = c.req.query('baseUrl')?.trim() ?? '';
+    const candidate = requested !== '' ? requested : defaultOllamaBaseUrl(options.getConfig());
+    const normalized = normalizeOllamaBaseUrl(candidate);
+    if (!normalized) {
+      return c.json(
+        { error: 'invalid_base_url', message: 'baseUrl must be a valid http(s) URL.' },
+        400,
+      );
+    }
+
+    const fetchFn = options.fetchFn ?? globalThis.fetch;
+    try {
+      const response = await fetchFn(normalized.apiTagsUrl, {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(OLLAMA_TIMEOUT_MS),
+      });
+
+      if (!response.ok) {
+        const discovery: OllamaDiscoveryResponse = {
+          reachable: false,
+          baseUrl: normalized.baseUrl,
+          models: [],
+          error: `Ollama answered with HTTP ${response.status}.`,
+        };
+        return c.json(discovery);
+      }
+
+      let payload: unknown;
+      try {
+        payload = await response.json();
+      } catch {
+        const discovery: OllamaDiscoveryResponse = {
+          reachable: true,
+          baseUrl: normalized.baseUrl,
+          models: [],
+          error: 'Ollama returned a response that is not valid JSON.',
+        };
+        return c.json(discovery);
+      }
+
+      const models = mapOllamaModels(payload);
+      const discovery: OllamaDiscoveryResponse = {
+        reachable: true,
+        baseUrl: normalized.baseUrl,
+        models: models ?? [],
+        ...(models === null ? { error: 'Ollama returned an unexpected /api/tags payload.' } : {}),
+      };
+      return c.json(discovery);
+    } catch (error) {
+      const discovery: OllamaDiscoveryResponse = {
+        reachable: false,
+        baseUrl: normalized.baseUrl,
+        models: [],
+        error: describeOllamaFailure(error, normalized.baseUrl),
+      };
+      return c.json(discovery);
+    }
+  });
+
+  router.post('/simulate', async (c) => {
+    const body = await readLimitedJson(c, MAX_STUDIO_JSON_BYTES);
+    if (!body.ok) return c.json({ error: 'invalid_body', message: body.message }, body.status);
+
+    const parsed = SimulationSchema.safeParse(body.value);
+    if (!parsed.success) {
+      return c.json(
+        {
+          error: 'invalid_request',
+          message: 'Invalid simulation request.',
+          issues: parsed.error.issues.map((issue) => ({
+            path: issue.path.join('.'),
+            message: issue.message,
+          })),
+        },
+        400,
+      );
+    }
+
+    let sandbox: MiaStorage;
+    try {
+      // Isolated, ephemeral storage: simulator leads/escalations never reach the production DB (or CRM).
+      sandbox = new MiaStorage({ path: ':memory:', dailyMessageLimit: -1 });
+    } catch {
+      return c.json(
+        { error: 'simulation_failed', message: 'Could not create the isolated simulation storage.' },
+        500,
+      );
+    }
+
+    const sessionId = `sim_${randomUUID()}`;
+    const langHint = parsed.data.langHint as SupportedLanguage | undefined;
+    // Stop generating as soon as the Studio tab disconnects (no orphaned LLM work).
+    const clientSignal = c.req.raw.signal;
+
+    try {
+      if (!options.knowledge.isLoaded) {
+        try {
+          await options.knowledge.load();
+        } catch {
+          // A missing knowledge base only means turns come back without citations.
+        }
+      }
+
+      const engine = new MiaEngine({
+        storage: sandbox,
+        knowledge: options.knowledge,
+        llm: options.llm,
+        persona: options.persona,
+        validationLimits: options.validationLimits,
+        autoLoadKnowledge: false,
+        onLeadEvent: async (): Promise<SinkDispatchResult[]> => [
+          { sinkId: 'simulator', sinkName: 'Simulator (Dry-Run)', ok: true, attempts: 1, durationMs: 0 },
+        ],
+        // Never ping the owner/admin during a dry run.
+        onAdminAlert: async () => undefined,
+        onError: (error, phase) => console.warn(`[MIA][simulator:${phase}]`, error),
+      });
+
+      const turns: SimulationTurnTrace[] = [];
+      let totalLatencyMs = 0;
+
+      for (const message of parsed.data.messages) {
+        if (clientSignal.aborted) break;
+        const turnStartedAt = performance.now();
+        let reply = '';
+        let lang: string = langHint ?? 'en';
+        let citations: SimulationTurnTrace['citations'] = [];
+        let errorMessage: string | undefined;
+        let done: { reply: string; lang: string; citations: KnowledgeCitation[] } | null = null;
+        const toolStates: PendingToolTrace[] = [];
+
+        try {
+          for await (const event of engine.processMessage({
+            sessionId,
+            channel: 'web',
+            text: message,
+            ...(langHint ? { langHint } : {}),
+            signal: clientSignal,
+          })) {
+            if (event.type === 'session') {
+              lang = event.lang;
+            } else if (event.type === 'token') {
+              reply += event.delta;
+            } else if (event.type === 'tool') {
+              if (event.status === 'started') {
+                if (toolStates.length < MAX_SIMULATION_TOOL_TRACES) {
+                  toolStates.push({ name: event.name, status: 'started' });
+                }
+                continue;
+              }
+              const pending = [...toolStates]
+                .reverse()
+                .find((state) => state.name === event.name && state.status === 'started');
+              if (pending) {
+                pending.status = event.status;
+                if (event.summary) pending.summary = event.summary;
+              } else if (toolStates.length < MAX_SIMULATION_TOOL_TRACES) {
+                toolStates.push({
+                  name: event.name,
+                  status: event.status,
+                  ...(event.summary ? { summary: event.summary } : {}),
+                });
+              }
+            } else if (event.type === 'done') {
+              done = { reply: event.reply, lang: event.lang, citations: event.citations };
+            } else if (event.type === 'error') {
+              errorMessage = event.message;
+            }
+          }
+        } catch (error) {
+          console.warn('[MIA][simulator:turn]', error);
+          errorMessage = 'The simulation turn failed before the assistant could answer.';
+        }
+
+        if (done) {
+          reply = done.reply;
+          lang = done.lang;
+          citations = mapSimulationCitations(done.citations);
+        } else if (!errorMessage) {
+          errorMessage = clientSignal.aborted
+            ? 'Simulation aborted by the client.'
+            : 'The assistant returned no final answer.';
+        }
+
+        const latencyMs = Math.max(0, Math.round(performance.now() - turnStartedAt));
+        totalLatencyMs += latencyMs;
+
+        let activeLead: SimulationTurnTrace['activeLead'] = null;
+        try {
+          activeLead = mapSimulationLead(sandbox.getActiveLead(sessionId));
+        } catch {
+          // Storage closed / unavailable: the trace simply reports no lead.
+        }
+
+        turns.push({
+          userMessage: message,
+          reply: reply.trim(),
+          lang,
+          latencyMs,
+          citations,
+          tools: finalizeToolTraces(toolStates),
+          activeLead,
+          ...(errorMessage ? { error: errorMessage } : {}),
+        });
+      }
+
+      const response: SimulationResponse = { sessionId, totalLatencyMs, turns };
+      return c.json(response);
+    } catch (error) {
+      console.warn('[MIA][simulator]', error);
+      return c.json(
+        { error: 'simulation_failed', message: 'The simulator could not complete this run.' },
+        500,
+      );
+    } finally {
+      try {
+        sandbox.close();
+      } catch {
+        // Already closed or never fully opened.
+      }
+    }
   });
 
   router.post('/test-llm', async (c) => {

@@ -237,4 +237,59 @@ export interface OverviewResponse {
   auditLogs: AuditLog[];
 }
 
-export type TabId = 'demo' | 'models' | 'knowledge' | 'integrations' | 'leads';
+/* -------------------------------------------------------------------------------------------------
+ * v1.0 Studio upgrades
+ * ------------------------------------------------------------------------------------------------ */
+
+export interface OllamaDiscoveredModel {
+  name: string;
+  sizeBytes?: number;
+  modifiedAt?: string;
+  parameterSize?: string;
+  quantization?: string;
+}
+
+export interface OllamaDiscoveryResponse {
+  reachable: boolean;
+  baseUrl: string;
+  models: OllamaDiscoveredModel[];
+  error?: string;
+}
+
+export interface SimulationToolTrace {
+  name: string;
+  status: 'completed' | 'failed';
+  summary?: string;
+}
+
+export interface SimulationTurnTrace {
+  userMessage: string;
+  reply: string;
+  lang: string;
+  latencyMs: number;
+  citations: Array<{ source: string; heading: string; score: number }>;
+  tools: SimulationToolTrace[];
+  activeLead: {
+    id: string;
+    status: string;
+    name: string;
+    phoneNormalized: string;
+    requestSummary: string;
+  } | null;
+  error?: string;
+}
+
+export interface SimulationResponse {
+  sessionId: string;
+  totalLatencyMs: number;
+  turns: SimulationTurnTrace[];
+}
+
+/** Sanitized, shareable config template (never contains raw secrets or secret previews). */
+export interface ExportedConfigBundle {
+  schemaVersion: 1;
+  exportedAt: string;
+  config: Omit<StudioConfig, 'presets' | 'channels'>;
+}
+
+export type TabId = 'demo' | 'simulator' | 'models' | 'knowledge' | 'integrations' | 'leads';

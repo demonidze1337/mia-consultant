@@ -267,6 +267,23 @@ button { cursor: pointer; }
   resize: vertical;
 }
 .mia-field textarea { min-height: 54px; }
+.mia-time-slots { display: flex; flex-wrap: wrap; gap: 6px; }
+.mia-time-slots button {
+  border: 1px solid var(--mia-border);
+  background: var(--mia-bg);
+  color: var(--mia-fg);
+  border-radius: 999px;
+  padding: 5px 11px;
+  font-size: 12px;
+  line-height: 1.2;
+}
+.mia-time-slots button:hover { border-color: var(--mia-accent); color: var(--mia-accent); }
+.mia-time-slots button[aria-pressed="true"] {
+  border-color: var(--mia-accent);
+  background: color-mix(in srgb, var(--mia-accent) 14%, transparent);
+  color: var(--mia-accent);
+  font-weight: 600;
+}
 .mia-form-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 2px; }
 .mia-form-error { color: var(--mia-danger); font-size: 12px; min-height: 15px; white-space: pre-wrap; }
 
