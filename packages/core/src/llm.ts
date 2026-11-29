@@ -278,9 +278,16 @@ interface OpenAIChunkToolCall {
 }
 
 interface OpenAIChunkChoice {
-  delta?: { content?: string | null; tool_calls?: OpenAIChunkToolCall[] };
+  delta?: {
+    content?: string | null;
+    /** Private chain-of-thought (reasoning models). Deliberately never surfaced as user content. */
+    reasoning_content?: string | null;
+    tool_calls?: OpenAIChunkToolCall[];
+  };
   message?: {
     content?: string | null;
+    /** Private chain-of-thought (reasoning models). Deliberately never surfaced as user content. */
+    reasoning_content?: string | null;
     tool_calls?: Array<{ id?: string; type?: string; function?: { name?: string; arguments?: string } }>;
   };
   finish_reason?: string | null;
@@ -361,6 +368,152 @@ function extractProviderError(payload: OpenAIChunk): string | null {
 
 function truncate(value: string, max = 2_000): string {
   return value.length <= max ? value : `${value.slice(0, max)}…`;
+}
+
+/* -------------------------------------------------------------------------------------------------
+ * Reasoning-token filtering
+ * ------------------------------------------------------------------------------------------------ */
+
+const THINK_OPEN_TAG = '<think';
+const THINK_CLOSE_TAG = '</think';
+/** Upper bound for whitespace/attribute text between `think` and its closing `>`. */
+const MAX_TAG_LENGTH = 512;
+
+interface ParsedThinkTag {
+  kind: 'open' | 'close';
+  length: number;
+}
+
+/**
+ * Streaming filter that removes ` thinking...</think>` reasoning blocks from model output.
+ *
+ * Reasoning models (DeepSeek R1/V4, Qwen3, …) may inline their chain of thought in
+ * `delta.content`. Those tokens must never reach the end user, yet SSE chunks split tags at
+ * arbitrary boundaries. This incremental parser therefore keeps a tiny carry buffer until it can
+ * decide whether `<` begins a think tag, supports multiple and nested blocks, tolerates
+ * attributes/case/whitespace, and drops unclosed reasoning entirely on `flush()`.
+ *
+ * Normal comparisons such as `a < b` pass through untouched.
+ */
+export class ThinkTagFilter {
+  private buffer = '';
+  private depth = 0;
+
+  /** Appends a raw chunk and returns the user-visible text that is now safe to stream. */
+  push(chunk: string): string {
+    if (typeof chunk !== 'string' || chunk.length === 0) return '';
+    this.buffer += chunk;
+    return this.drain(false);
+  }
+
+  /** Finalizes the stream: emits pending literal text, but never unclosed reasoning. */
+  flush(): string {
+    const output = this.drain(true);
+    this.buffer = '';
+    this.depth = 0;
+    return output;
+  }
+
+  /** True while the filter is inside an unterminated ` thinking` block. */
+  get insideThink(): boolean {
+    return this.depth > 0;
+  }
+
+  private drain(final: boolean): string {
+    let output = '';
+
+    for (;;) {
+      if (this.depth > 0) {
+        if (final) {
+          // Unterminated reasoning block: discard everything that is still buffered.
+          this.buffer = '';
+          break;
+        }
+        const open = this.buffer.indexOf('<');
+        if (open < 0) {
+          this.buffer = '';
+          break;
+        }
+        if (open > 0) this.buffer = this.buffer.slice(open);
+
+        const tag = this.matchTag(false);
+        if (tag === 'wait') break;
+        if (tag) {
+          this.buffer = this.buffer.slice(tag.length);
+          this.depth += tag.kind === 'open' ? 1 : -1;
+          continue;
+        }
+        // Not a think tag: drop the '<' and keep scanning inside the reasoning block.
+        this.buffer = this.buffer.slice(1);
+        continue;
+      }
+
+      const open = this.buffer.indexOf('<');
+      if (open < 0) {
+        output += this.buffer;
+        this.buffer = '';
+        break;
+      }
+      if (open > 0) {
+        output += this.buffer.slice(0, open);
+        this.buffer = this.buffer.slice(open);
+      }
+
+      const tag = this.matchTag(final);
+      if (tag === 'wait') {
+        if (!final) break;
+        output += this.buffer;
+        this.buffer = '';
+        break;
+      }
+      if (tag) {
+        // A stray closing tag without an opening one is stripped as well.
+        if (tag.kind === 'open') this.depth = 1;
+        this.buffer = this.buffer.slice(tag.length);
+        continue;
+      }
+
+      output += '<';
+      this.buffer = this.buffer.slice(1);
+    }
+
+    return output;
+  }
+
+  /** Parses a think tag at the start of the buffer, `'wait'` for an incomplete prefix, or null. */
+  private matchTag(final: boolean): ParsedThinkTag | 'wait' | null {
+    const lower = this.buffer.toLowerCase();
+
+    for (const [kind, tag] of [
+      ['open', THINK_OPEN_TAG],
+      ['close', THINK_CLOSE_TAG],
+    ] as const) {
+      if (!lower.startsWith(tag)) {
+        if (tag.startsWith(lower)) {
+          // The buffer is a strict prefix of a potential tag (`<thi`, `</thi`, …).
+          return final ? null : 'wait';
+        }
+        continue;
+      }
+
+      let cursor = tag.length;
+      if (cursor >= this.buffer.length) return final ? null : 'wait';
+
+      const next = this.buffer[cursor]!;
+      if (next === '>') return { kind, length: cursor + 1 };
+      if (next !== ' ' && next !== '\t' && next !== '\n' && next !== '\r') return null;
+
+      const close = this.buffer.indexOf('>', cursor);
+      if (close < 0) {
+        if (this.buffer.length > MAX_TAG_LENGTH) return null;
+        return final ? null : 'wait';
+      }
+      if (close - cursor > MAX_TAG_LENGTH) return null;
+      return { kind, length: close + 1 };
+    }
+
+    return null;
+  }
 }
 
 export class OpenAICompatibleLLMClient implements LLMClient {
@@ -471,7 +624,8 @@ export class OpenAICompatibleLLMClient implements LLMClient {
         if (providerError) throw new LLMError(providerError, { code: 'provider_error' });
 
         const choice = payload.choices?.[0];
-        const content = choice?.message?.content ?? '';
+        const thinkFilter = new ThinkTagFilter();
+        const content = thinkFilter.push(choice?.message?.content ?? '') + thinkFilter.flush();
         const toolCalls = (choice?.message?.tool_calls ?? []).map((call, index) => ({
           id: call.id?.trim() || `call_${index}`,
           name: call.function?.name ?? '',
@@ -491,6 +645,7 @@ export class OpenAICompatibleLLMClient implements LLMClient {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       const toolAccumulators = new Map<number, { id: string; name: string; argumentsJson: string }>();
+      const thinkFilter = new ThinkTagFilter();
       let content = '';
       let finishReason: string | null = null;
       let usage: LLMUsage | undefined;
@@ -516,8 +671,12 @@ export class OpenAICompatibleLLMClient implements LLMClient {
         const choice = payload.choices?.[0];
         const deltaContent = choice?.delta?.content;
         if (typeof deltaContent === 'string' && deltaContent.length > 0) {
-          content += deltaContent;
-          yield { type: 'delta', text: deltaContent };
+          // `delta.reasoning_content` is intentionally ignored; inline think blocks are filtered.
+          const visible = thinkFilter.push(deltaContent);
+          if (visible.length > 0) {
+            content += visible;
+            yield { type: 'delta', text: visible };
+          }
         }
 
         for (const [position, call] of (choice?.delta?.tool_calls ?? []).entries()) {
@@ -605,6 +764,12 @@ export class OpenAICompatibleLLMClient implements LLMClient {
         } catch {
           // The stream may already be closed/aborted; nothing to release.
         }
+      }
+
+      const tail = thinkFilter.flush();
+      if (tail.length > 0) {
+        content += tail;
+        yield { type: 'delta', text: tail };
       }
 
       const toolCalls: LLMToolCall[] = [...toolAccumulators.entries()]

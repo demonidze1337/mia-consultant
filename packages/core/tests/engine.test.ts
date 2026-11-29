@@ -9,6 +9,7 @@ import {
   MiaEngine,
   MiaStorage,
   OpenAICompatibleLLMClient,
+  ThinkTagFilter,
   buildSystemPrompt,
   createLLMClient,
 } from '../src/index.js';
@@ -476,6 +477,121 @@ describe('OpenAICompatibleLLMClient', () => {
     const connection = await client.testConnection();
     expect(connection.ok).toBe(true);
     expect(connection.message).toContain('2 models');
+  });
+
+  it('strips split <think > blocks and ignores reasoning_content while streaming', async () => {
+    const chunks = [
+      'data: {"choices":[{"delta":{"reasoning_content":"private chain of thought"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"<thi"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"nk >secret plan</th"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"ink >Hello! 1 <"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":" 2"}}]}\n\n',
+      'data: [DONE]\n\n',
+    ];
+    const fetchFn = vi.fn(async () => sseResponse(chunks));
+    const client = new OpenAICompatibleLLMClient({
+      baseUrl: 'https://api.test/v1',
+      model: 'deepseek-r1',
+      fetchFn: fetchFn as unknown as typeof fetch,
+    });
+
+    const events: LLMStreamEvent[] = [];
+    for await (const event of client.streamChat({ messages: [{ role: 'user', content: 'hi' }] })) {
+      events.push(event);
+    }
+
+    const text = events
+      .filter((event) => event.type === 'delta')
+      .map((event) => (event.type === 'delta' ? event.text : ''))
+      .join('');
+    expect(text).toBe('Hello! 1 < 2');
+    expect(text.toLowerCase()).not.toContain('think');
+    expect(text).not.toContain('secret');
+
+    const doneEvent = events.at(-1);
+    expect(doneEvent?.type === 'done' && doneEvent.content).toBe('Hello! 1 < 2');
+  });
+
+  it('strips <think > blocks from non-streaming JSON completions', async () => {
+    const fetchFn = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: '<think type="reasoning">plan</THINK >Final answer',
+                  reasoning_content: 'private chain of thought',
+                },
+                finish_reason: 'stop',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+    const client = new OpenAICompatibleLLMClient({
+      baseUrl: 'https://api.test/v1',
+      model: 'deepseek-r1',
+      fetchFn: fetchFn as unknown as typeof fetch,
+    });
+
+    const events: LLMStreamEvent[] = [];
+    for await (const event of client.streamChat({ messages: [{ role: 'user', content: 'hi' }] })) {
+      events.push(event);
+    }
+
+    expect(
+      events
+        .filter((event) => event.type === 'delta')
+        .map((event) => (event.type === 'delta' ? event.text : '')),
+    ).toEqual(['Final answer']);
+    const doneEvent = events.at(-1);
+    expect(doneEvent?.type === 'done' && doneEvent.content).toBe('Final answer');
+  });
+});
+
+describe('ThinkTagFilter', () => {
+  it('strips reasoning blocks split at arbitrary chunk boundaries', () => {
+    const filter = new ThinkTagFilter();
+    let output = '';
+    output += filter.push('<thi');
+    output += filter.push('nk>secret</th');
+    output += filter.push('ink>Hello!');
+    output += filter.flush();
+    expect(output).toBe('Hello!');
+  });
+
+  it('strips multiple and nested reasoning blocks', () => {
+    const filter = new ThinkTagFilter();
+    const source = 'Before <think >one</think > middle <think >outer<think >inner</think > more</think > after';
+    let output = '';
+    for (const char of source) output += filter.push(char);
+    output += filter.flush();
+    expect(output).toBe('Before  middle  after');
+  });
+
+  it('drops unclosed reasoning blocks entirely', () => {
+    const filter = new ThinkTagFilter();
+    expect(filter.push('Visible <think >private reasoning')).toBe('Visible ');
+    expect(filter.insideThink).toBe(true);
+    expect(filter.flush()).toBe('');
+    expect(filter.insideThink).toBe(false);
+  });
+
+  it('preserves comparisons and literal angle brackets', () => {
+    const filter = new ThinkTagFilter();
+    let output = filter.push('if a < b and c <= d then <thi');
+    output += filter.push('s is fine');
+    output += filter.flush();
+    expect(output).toBe('if a < b and c <= d then <this is fine');
+  });
+
+  it('handles attributes, mixed case and stray closing tags', () => {
+    const filter = new ThinkTagFilter();
+    let output = filter.push('<THINK class="x">hidden</THINK >visible</think > ok');
+    output += filter.flush();
+    expect(output).toBe('visible ok');
   });
 });
 

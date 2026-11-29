@@ -50,6 +50,31 @@ function sseResponse(events: unknown[]): Response {
   } as unknown as Response;
 }
 
+/** Same SSE frames, but each frame is delivered in its own reader chunk. */
+function sseChunkedResponse(events: unknown[]): Response {
+  const frames = events.map(
+    (event) => `event: ${(event as { type: string }).type}\ndata: ${JSON.stringify(event)}\n\n`,
+  );
+  let index = 0;
+  return {
+    ok: true,
+    status: 200,
+    body: {
+      getReader() {
+        return {
+          read: async () => {
+            if (index >= frames.length) return { done: true, value: undefined };
+            const value = new TextEncoder().encode(frames[index]);
+            index += 1;
+            return { done: false, value };
+          },
+          cancel: async () => undefined,
+        };
+      },
+    },
+  } as unknown as Response;
+}
+
 interface HandlerOverrides {
   session?: (body: Record<string, unknown>) => unknown;
   history?: (init: RequestInit) => unknown;
@@ -147,6 +172,58 @@ describe('Shadow DOM isolation', () => {
     expect(document.querySelectorAll('.mia-bubble')).toHaveLength(0);
     expect(shadow(widget).querySelector('.mia-bubble')).toBeNull(); // no messages yet
   });
+
+  it('survives a hostile universal host stylesheet without losing shadow tree or behaviour', async () => {
+    const { widget } = await mount(
+      baseHandler({
+        chat: () =>
+          sseResponse([
+            { type: 'token', delta: 'Still working under hostile CSS' },
+            {
+              type: 'done',
+              reply: 'Still working under hostile CSS',
+              lang: 'en',
+              citations: [],
+              activeLead: null,
+            },
+          ]),
+      }),
+    );
+
+    const hostile = document.createElement('style');
+    hostile.textContent = `
+      * { display: none !important; color: red !important; }
+      .mia-panel { display: none !important; visibility: hidden !important; }
+      .mia-bubble, .mia-fab, .mia-input { display: none !important; }
+    `;
+    document.head.appendChild(hostile);
+
+    const root = shadow(widget);
+    // Light-DOM selectors must not match anything inside the shadow tree.
+    expect(document.querySelectorAll('.mia-panel')).toHaveLength(0);
+    expect(document.querySelectorAll('.mia-bubble, .mia-fab, .mia-input')).toHaveLength(0);
+    expect(document.querySelectorAll('mia-chat-widget .mia-panel')).toHaveLength(0);
+
+    // Shadow tree stays structurally intact and keeps its own scoped stylesheet.
+    expect(root.querySelector('.mia-panel')).toBeInstanceOf(HTMLElement);
+    expect(root.querySelector('.mia-fab')).toBeInstanceOf(HTMLElement);
+    expect(root.querySelector<HTMLTextAreaElement>('.mia-input')).toBeInstanceOf(HTMLTextAreaElement);
+    expect(root.querySelectorAll('.mia-panel, .mia-fab, .mia-input').length).toBeGreaterThanOrEqual(3);
+    const scopedStyle = root.querySelector('style');
+    expect(scopedStyle?.textContent).toContain(':host');
+    expect(scopedStyle?.textContent).toContain('all: initial');
+
+    // Host CSS is not applied as inline styles and cannot disable the widget's behaviour.
+    expect(root.querySelector<HTMLElement>('.mia-panel')?.style.display).toBe('');
+    widget.open();
+    expect(root.querySelector('.mia-panel')?.classList.contains('mia-open')).toBe(true);
+    expect(root.querySelector('.mia-panel')?.getAttribute('aria-hidden')).toBe('false');
+
+    await widget.sendMessage('Are you still there?');
+    const bubbles = Array.from(root.querySelectorAll('.mia-msg.mia-assistant .mia-bubble'));
+    expect(bubbles.some((bubble) => bubble.textContent?.includes('Still working'))).toBe(true);
+    expect(document.querySelectorAll('.mia-bubble')).toHaveLength(0);
+  });
 });
 
 describe('safe markdown rendering', () => {
@@ -229,6 +306,41 @@ describe('safe markdown rendering', () => {
     expect((window as unknown as { __mia_xss?: number }).__mia_xss).toBeUndefined();
     expect(root.textContent).toContain('javascript:alert(1)');
   });
+
+  it('keeps split-chunk streamed XSS payloads inert until and after the final render', async () => {
+    const xssReply = '<img src=x onerror=alert(1)>[click](javascript:alert(1))';
+    const { widget } = await mount(
+      baseHandler({
+        chat: () =>
+          sseChunkedResponse([
+            { type: 'session', sessionId: 'sid-1', lang: 'en' },
+            { type: 'token', delta: '<img src=x on' },
+            { type: 'token', delta: 'error=alert(1)>' },
+            { type: 'token', delta: '[click](java' },
+            { type: 'token', delta: 'script:alert(1))' },
+            { type: 'done', reply: xssReply, lang: 'en', citations: [], activeLead: null },
+          ]),
+      }),
+    );
+
+    await widget.sendMessage('Render this hostile stream');
+
+    const root = shadow(widget);
+    expect(root.querySelector('script')).toBeNull();
+    expect(root.querySelector('img')).toBeNull();
+    expect(root.querySelectorAll('a')).toHaveLength(0);
+    expect(root.querySelectorAll('.mia-bubble [src], .mia-bubble [href]')).toHaveLength(0);
+    expect(root.innerHTML).not.toContain('<img');
+    expect(root.textContent).toContain('<img src=x onerror=alert(1)>');
+    expect(root.textContent).toContain('javascript:alert(1)');
+    expect((window as unknown as { __mia_xss?: number }).__mia_xss).toBeUndefined();
+
+    const bubble = root.querySelector('.mia-msg.mia-assistant .mia-bubble');
+    expect(bubble?.textContent).toContain('<img src=x onerror=alert(1)>');
+    expect(bubble?.textContent).toContain('javascript:alert(1)');
+    expect(bubble?.textContent).not.toContain('<script');
+    expect(bubble?.querySelector('img, script, a')).toBeNull();
+  });
 });
 
 describe('session bootstrap & history restore', () => {
@@ -291,6 +403,107 @@ describe('session bootstrap & history restore', () => {
     expect(calls.filter((call) => call.url.endsWith('/api/widget/history'))).toHaveLength(0);
     expect(localStorage.getItem('mia_session:default')).toBe('token-1');
     expect(widget.getConfig().widgetId).toBe('default');
+  });
+
+  it('restores token, history and active lead across disconnect, outage and reconnect', async () => {
+    localStorage.setItem('mia_session:reconnect', 'saved-token');
+    const lead = {
+      id: 'lead_reconnect',
+      status: 'active',
+      name: 'Mira',
+      phoneNormalized: '+79990001122',
+      requestSummary: 'Ceramic tea set',
+      preferredTime: 'Friday',
+      comment: null,
+    };
+    const historyPayload = {
+      sessionId: 'sid-reconnect',
+      lang: 'en',
+      activeLead: lead,
+      messages: [
+        { id: 1, role: 'user', content: 'Hello before disconnect', createdAt: '2026-02-01T10:00:00Z' },
+        {
+          id: 2,
+          role: 'assistant',
+          content: 'Welcome back after reconnect',
+          createdAt: '2026-02-01T10:00:01Z',
+        },
+      ],
+    };
+
+    let sessionCalls = 0;
+    let historyCalls = 0;
+    let offline = false;
+
+    const { widget, calls } = await mount(
+      baseHandler({
+        session: (body) => {
+          sessionCalls += 1;
+          if (offline) throw new Error('Network is down');
+          return {
+            sessionToken: typeof body.sessionToken === 'string' ? body.sessionToken : 'fresh-token',
+            sessionId: 'sid-reconnect',
+            lang: 'en',
+            activeLead: lead,
+            quickReplies: [],
+          };
+        },
+        history: () => {
+          historyCalls += 1;
+          return historyPayload;
+        },
+      }),
+      { 'widget-id': 'reconnect' },
+    );
+
+    const root = shadow(widget);
+    expect(sessionCalls).toBe(1);
+    expect(historyCalls).toBe(1);
+    expect(localStorage.getItem('mia_session:reconnect')).toBe('saved-token');
+    expect(root.textContent).toContain('Hello before disconnect');
+    expect(root.querySelector('.mia-card')?.textContent).toContain('+79990001122');
+
+    // Disconnect: cancel any activity but keep the persisted token.
+    widget.remove();
+    expect(widget.isConnected).toBe(false);
+
+    // Reconnect while the API is unreachable: the widget shows a recoverable error.
+    offline = true;
+    document.body.appendChild(widget);
+    await widget.ready;
+    expect(sessionCalls).toBe(2);
+    expect(historyCalls).toBe(1);
+    expect(root.textContent).toContain('Something went wrong');
+    expect(localStorage.getItem('mia_session:reconnect')).toBe('saved-token');
+
+    // Reconnect after the API recovers: same token, history and active lead are restored.
+    widget.remove();
+    offline = false;
+    document.body.appendChild(widget);
+    await widget.ready;
+    expect(sessionCalls).toBe(3);
+    expect(historyCalls).toBe(2);
+    expect(localStorage.getItem('mia_session:reconnect')).toBe('saved-token');
+    expect(root.textContent).toContain('Hello before disconnect');
+    expect(root.textContent).toContain('Welcome back after reconnect');
+    expect(root.textContent).not.toContain('Something went wrong');
+    expect(root.querySelectorAll('.mia-card')).toHaveLength(1);
+    expect(root.querySelector('.mia-card')?.textContent).toContain('+79990001122');
+    expect(buttons(root, '.mia-card [data-action="cancel-lead"]')).toHaveLength(1);
+
+    const sessionRequests = calls.filter((call) => call.url.endsWith('/api/widget/session'));
+    expect(sessionRequests).toHaveLength(3);
+    for (const request of sessionRequests) {
+      expect(JSON.parse(String(request.init.body))).toMatchObject({ sessionToken: 'saved-token' });
+    }
+
+    const historyRequests = calls.filter((call) => call.url.endsWith('/api/widget/history'));
+    expect(historyRequests).toHaveLength(2);
+    for (const request of historyRequests) {
+      expect((request.init.headers as Record<string, string>).Authorization).toBe(
+        'Bearer saved-token',
+      );
+    }
   });
 });
 
