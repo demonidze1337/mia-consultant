@@ -21,17 +21,22 @@ import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import {
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  SttError,
   executeNativeTool,
   generateSessionId,
   normalizeLanguageTag,
   t,
+  validateImageAttachments,
 } from '@mia/core';
 import type {
+  ChatAttachment,
   KnowledgeCitation,
   LeadRecord,
   MessageBatch,
   SessionTokenPayload,
   SmartMessageBuffer,
+  SttClient,
   SupportedLanguage,
   ToolExecutionContext,
   ToolExecutionResult,
@@ -49,7 +54,7 @@ import type {
  * Errors / helpers
  * ------------------------------------------------------------------------------------------------ */
 
-type JsonStatus = 400 | 401 | 403 | 404 | 413 | 429 | 500 | 502;
+type JsonStatus = 400 | 401 | 403 | 404 | 415 | 429 | 500 | 502 | 503 | 504;
 
 function errorResponse(c: Context, status: JsonStatus, body: Record<string, unknown>) {
   c.header('Cache-Control', 'no-store');
@@ -102,16 +107,75 @@ function extractSessionToken(c: Context): string | null {
     const match = /^Bearer\s+(.+)$/iu.exec(authorization);
     if (match?.[1]) return match[1].trim();
   }
-  const header = c.req.header('x-mia-session')?.trim();
-  return header && header !== '' ? header : null;
+  for (const headerName of ['x-mia-session-token', 'x-mia-session'] as const) {
+    const header = c.req.header(headerName)?.trim();
+    if (header && header !== '') return header;
+  }
+  return null;
 }
 
-function authenticate(c: Context, options: WidgetApiOptions): { token: string; payload: SessionTokenPayload } | null {
-  const token = extractSessionToken(c);
-  if (token === null) return null;
+function verifySessionToken(
+  options: WidgetApiOptions,
+  token: string | null,
+): { token: string; payload: SessionTokenPayload } | null {
+  if (token === null || token === '') return null;
   const verified = options.tokenService.verify(token);
   if (!verified.valid || verified.payload.ch !== 'web') return null;
   return { token, payload: verified.payload };
+}
+
+function authenticate(c: Context, options: WidgetApiOptions): { token: string; payload: SessionTokenPayload } | null {
+  return verifySessionToken(options, extractSessionToken(c));
+}
+
+type MultimodalCapabilities = { voiceEnabled: boolean; visionEnabled: boolean };
+
+function resolveMultimodalCapabilities(options: WidgetApiOptions): MultimodalCapabilities {
+  if (options.getMultimodalCapabilities) {
+    try {
+      const reported = options.getMultimodalCapabilities();
+      return {
+        voiceEnabled: reported.voiceEnabled === true,
+        visionEnabled: reported.visionEnabled === true,
+      };
+    } catch {
+      // Capability reporting must never break bootstrapping; fall back to static config below.
+    }
+  }
+  return {
+    voiceEnabled: options.stt?.getConfig().enabled === true,
+    visionEnabled: false,
+  };
+}
+
+function isFileLike(value: unknown): value is File {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { arrayBuffer?: unknown }).arrayBuffer === 'function' &&
+    typeof (value as { type?: unknown }).type === 'string' &&
+    typeof (value as { name?: unknown }).name === 'string'
+  );
+}
+
+function declaredContentLength(c: Context): number | null {
+  const raw = c.req.header('content-length');
+  if (!raw) return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function rateLimitExceeded(c: Context, options: WidgetApiOptions): Response | null {
+  if (!options.rateLimiter) return null;
+  const observed = options.rateLimiter.consume(clientThrottleKey(c, options.trustProxyHeaders === true));
+  if (observed.allowed) return null;
+  const retryAfterMs = Math.max(0, observed.resetAtMs - Date.now());
+  c.header('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1_000))));
+  return errorResponse(c, 429, {
+    error: 'rate_limited',
+    message: t('en', 'system.rate_limited'),
+    retryAfterMs,
+  });
 }
 
 type BodyRead = { ok: true; value: unknown } | { ok: false };
@@ -265,6 +329,11 @@ export class WidgetChatCoordinator {
       for (const old of [...state.active]) old.supersede(SUPERSEDED_REASON);
     }
 
+    // Images from every message in the debounced batch travel into the single merged engine turn.
+    const attachments: ChatAttachment[] = batch.messages
+      .flatMap((message) => message.attachments ?? [])
+      .slice(0, MAX_ATTACHMENTS_PER_MESSAGE);
+
     const subscribers = new Set(state.waiting);
     state.waiting.clear();
     state.active = subscribers;
@@ -275,6 +344,7 @@ export class WidgetChatCoordinator {
         sessionId: batch.sessionId,
         channel: batch.channel,
         text: batch.text,
+        ...(attachments.length > 0 ? { attachments } : {}),
         ...(batch.lang ? { langHint: batch.lang } : {}),
         signal,
       })) {
@@ -359,7 +429,9 @@ const TypingBodySchema = z.object({
 });
 
 const ChatBodySchema = z.object({
-  message: z.string().trim().min(1).max(20_000),
+  /** Optional when at least one image attachment is present. */
+  message: z.string().max(20_000).optional(),
+  attachments: z.unknown().optional(),
   typing: z.boolean().optional(),
   lang: z.string().max(35).optional(),
   meta: z.record(z.string(), z.unknown()).optional(),
@@ -408,7 +480,7 @@ export function createWidgetRouter(options: WidgetApiOptions): Hono {
       c.header('Access-Control-Allow-Origin', '*');
     }
     c.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    c.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-MIA-Session');
+    c.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-MIA-Session, X-MIA-Session-Token');
     c.header('Access-Control-Max-Age', '86400');
     c.header('Cache-Control', 'no-store');
     c.header('X-Content-Type-Options', 'nosniff');
@@ -424,6 +496,120 @@ export function createWidgetRouter(options: WidgetApiOptions): Hono {
     }
 
     return await next();
+  });
+
+  /* ------------------------------- capability bootstrap ------------------------------- */
+
+  router.get('/api/widget/bootstrap', (c) => {
+    const capabilities = resolveMultimodalCapabilities(options);
+    return c.json({
+      ok: true,
+      ...capabilities,
+      quickReplies,
+    });
+  });
+
+  /* ------------------------------- speech-to-text ------------------------------- */
+
+  router.post('/api/widget/transcribe', async (c) => {
+    const stt: SttClient | undefined = options.stt;
+    if (!stt || !stt.getConfig().enabled) {
+      return errorResponse(c, 503, {
+        ok: false,
+        error: 'Voice transcription is not enabled on this server.',
+      });
+    }
+
+    const config = stt.getConfig();
+    const contentLength = declaredContentLength(c);
+    if (contentLength !== null && contentLength > config.maxAudioBytes + 256 * 1024) {
+      // 400 (not 413) keeps the widget contract uniform: every rejected upload is actionable.
+      return errorResponse(c, 400, {
+        ok: false,
+        error: `Audio file is too large. Maximum: ${Math.round(config.maxAudioBytes / (1024 * 1024))} MB.`,
+      });
+    }
+
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    let audioBytes: Uint8Array | null = null;
+    let mimeType = '';
+    let filename: string | undefined;
+    let formToken: string | undefined;
+
+    if (contentType.includes('multipart/form-data')) {
+      let body: Record<string, unknown>;
+      try {
+        body = (await c.req.parseBody()) as Record<string, unknown>;
+      } catch {
+        return errorResponse(c, 400, { ok: false, error: 'Malformed multipart body.' });
+      }
+      const tokenField = body['sessionToken'];
+      if (typeof tokenField === 'string') formToken = tokenField.trim();
+      const candidate = body['audio'] ?? body['file'];
+      if (!isFileLike(candidate)) {
+        return errorResponse(c, 400, {
+          ok: false,
+          error: 'A multipart "audio" or "file" field is required.',
+        });
+      }
+      audioBytes = new Uint8Array(await candidate.arrayBuffer());
+      mimeType = candidate.type;
+      filename = candidate.name !== '' ? candidate.name : undefined;
+    } else if (contentType.startsWith('audio/')) {
+      try {
+        audioBytes = new Uint8Array(await c.req.arrayBuffer());
+      } catch {
+        return errorResponse(c, 400, { ok: false, error: 'Could not read the audio body.' });
+      }
+      mimeType = contentType.split(';')[0]!.trim();
+    } else {
+      return errorResponse(c, 415, {
+        ok: false,
+        error: 'Send multipart/form-data with an "audio" field or a raw audio/* body.',
+      });
+    }
+
+    const auth = verifySessionToken(options, extractSessionToken(c) ?? formToken ?? null);
+    if (!auth) {
+      return errorResponse(c, 401, { ok: false, error: 'A valid session token is required.' });
+    }
+    const session = options.storage.getSession(auth.payload.sid);
+    if (!session) {
+      return errorResponse(c, 401, { ok: false, error: 'This session no longer exists.' });
+    }
+
+    const limited = rateLimitExceeded(c, options);
+    if (limited) return limited;
+
+    if (!audioBytes || audioBytes.byteLength === 0) {
+      return errorResponse(c, 400, { ok: false, error: 'Audio file is empty.' });
+    }
+
+    try {
+      const result = await stt.transcribe({
+        audio: audioBytes,
+        mimeType,
+        ...(filename ? { filename } : {}),
+      });
+      return c.json({
+        ok: true,
+        text: result.text,
+        lang: result.lang ?? resolveLang(session.lang),
+      });
+    } catch (error) {
+      const sttError = error instanceof SttError ? error : null;
+      const message = error instanceof Error ? error.message : 'Transcription failed.';
+      if (sttError?.code === 'invalid_audio') {
+        return errorResponse(c, 400, { ok: false, error: message });
+      }
+      if (sttError?.code === 'timeout') {
+        return errorResponse(c, 504, { ok: false, error: message });
+      }
+      if (sttError?.code === 'http_error') {
+        return errorResponse(c, 502, { ok: false, error: message });
+      }
+      return errorResponse(c, 502, { ok: false, error: message });
+    }
   });
 
   /* ------------------------------- session bootstrap ------------------------------- */
@@ -444,6 +630,7 @@ export function createWidgetRouter(options: WidgetApiOptions): Hono {
 
     const hint = normalizeHint(parsed.data.lang);
     const providedToken = parsed.data.sessionToken?.trim();
+    const capabilities = resolveMultimodalCapabilities(options);
 
     if (providedToken) {
       const verified = options.tokenService.verify(providedToken);
@@ -466,6 +653,7 @@ export function createWidgetRouter(options: WidgetApiOptions): Hono {
           lang: session.lang,
           activeLead: options.storage.getActiveLead(sessionId),
           quickReplies,
+          ...capabilities,
         };
         return c.json(response);
       }
@@ -485,6 +673,7 @@ export function createWidgetRouter(options: WidgetApiOptions): Hono {
       lang: session.lang,
       activeLead: options.storage.getActiveLead(sessionId),
       quickReplies,
+      ...capabilities,
     };
     return c.json(response);
   });
@@ -572,6 +761,15 @@ export function createWidgetRouter(options: WidgetApiOptions): Hono {
       });
     }
 
+    const messageText = typeof parsed.data.message === 'string' ? parsed.data.message.trim() : '';
+    const attachments = validateImageAttachments(parsed.data.attachments);
+    if (!attachments.ok) {
+      return errorResponse(c, 400, { error: 'invalid_attachment', message: attachments.error });
+    }
+    if (messageText === '' && attachments.items.length === 0) {
+      return errorResponse(c, 400, { error: 'invalid_body', message: 'Message text is empty.' });
+    }
+
     const sessionId = auth.payload.sid;
     const existingSession = options.storage.getSession(sessionId);
     const session = existingSession
@@ -602,8 +800,9 @@ export function createWidgetRouter(options: WidgetApiOptions): Hono {
       pushResult = await options.buffer.push({
         sessionId,
         channel: 'web',
-        text: parsed.data.message,
+        text: messageText,
         lang,
+        ...(attachments.items.length > 0 ? { attachments: attachments.items } : {}),
         ...(parsed.data.typing !== undefined ? { typing: parsed.data.typing } : {}),
         ...(parsed.data.meta !== undefined ? { meta: parsed.data.meta } : {}),
       });

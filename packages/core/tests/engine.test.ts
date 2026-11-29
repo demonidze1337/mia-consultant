@@ -929,4 +929,20 @@ describe('MiaEngine + native tools', () => {
     expect(llm.requests).toHaveLength(3);
     expect(llm.requests[2]?.tools).toBeUndefined();
   });
+
+  it('strips leaked DeepSeek DSML tool-call blocks split across streaming chunks', () => {
+    const filter = new ThinkTagFilter();
+    const chunks = [
+      'Hello! <｜DS',
+      'ML｜ calls>\n<｜DSML｜ invoke name="search_kb">\n',
+      '<｜DSML｜ parameter name="query">price</｜DSML｜ parameter>\n',
+      '</｜DSML｜ invoke>\n</｜DSML｜ calls> Here is the price.',
+    ];
+    let out = '';
+    for (const chunk of chunks) out += filter.push(chunk);
+    out += filter.flush();
+    expect(out).toBe('Hello!  Here is the price.');
+    expect(out).not.toContain('DSML');
+    expect(out).not.toContain('search_kb');
+  });
 });

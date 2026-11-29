@@ -50,6 +50,13 @@ export interface MiaWidgetLabels {
   cancel: string;
   citations: string;
   newChat: string;
+  attachImage: string;
+  removeImage: string;
+  startVoice: string;
+  stopVoice: string;
+  transcribing: string;
+  imageType: string;
+  imageSize: string;
 }
 
 const EN: MiaWidgetLabels = {
@@ -80,6 +87,13 @@ const EN: MiaWidgetLabels = {
   cancel: 'Cancel',
   citations: 'Sources',
   newChat: 'New chat',
+  attachImage: 'Attach image',
+  removeImage: 'Remove image',
+  startVoice: 'Record a voice message',
+  stopVoice: 'Stop recording',
+  transcribing: 'Transcribing…',
+  imageType: 'Only PNG, JPEG, WebP or GIF images are supported.',
+  imageSize: 'The image is too large (maximum 4 MB).',
 };
 
 const RU: MiaWidgetLabels = {
@@ -110,6 +124,13 @@ const RU: MiaWidgetLabels = {
   cancel: 'Отмена',
   citations: 'Источники',
   newChat: 'Новый чат',
+  attachImage: 'Прикрепить изображение',
+  removeImage: 'Удалить изображение',
+  startVoice: 'Записать голосовое сообщение',
+  stopVoice: 'Остановить запись',
+  transcribing: 'Распознаём речь…',
+  imageType: 'Поддерживаются только изображения PNG, JPEG, WebP или GIF.',
+  imageSize: 'Изображение слишком большое (максимум 4 МБ).',
 };
 
 const ES: MiaWidgetLabels = {
@@ -140,6 +161,13 @@ const ES: MiaWidgetLabels = {
   cancel: 'Cancelar',
   citations: 'Fuentes',
   newChat: 'Nuevo chat',
+  attachImage: 'Adjuntar imagen',
+  removeImage: 'Quitar imagen',
+  startVoice: 'Grabar un mensaje de voz',
+  stopVoice: 'Detener la grabación',
+  transcribing: 'Transcribiendo…',
+  imageType: 'Solo se admiten imágenes PNG, JPEG, WebP o GIF.',
+  imageSize: 'La imagen es demasiado grande (máximo 4 MB).',
 };
 
 const DE: MiaWidgetLabels = {
@@ -170,6 +198,13 @@ const DE: MiaWidgetLabels = {
   cancel: 'Abbrechen',
   citations: 'Quellen',
   newChat: 'Neuer Chat',
+  attachImage: 'Bild anhängen',
+  removeImage: 'Bild entfernen',
+  startVoice: 'Sprachnachricht aufnehmen',
+  stopVoice: 'Aufnahme stoppen',
+  transcribing: 'Wird transkribiert…',
+  imageType: 'Nur PNG-, JPEG-, WebP- oder GIF-Bilder werden unterstützt.',
+  imageSize: 'Das Bild ist zu groß (maximal 4 MB).',
 };
 
 const FR: MiaWidgetLabels = {
@@ -200,6 +235,13 @@ const FR: MiaWidgetLabels = {
   cancel: 'Annuler',
   citations: 'Sources',
   newChat: 'Nouvelle discussion',
+  attachImage: 'Joindre une image',
+  removeImage: "Retirer l'image",
+  startVoice: 'Enregistrer un message vocal',
+  stopVoice: "Arrêter l'enregistrement",
+  transcribing: 'Transcription…',
+  imageType: 'Seules les images PNG, JPEG, WebP ou GIF sont prises en charge.',
+  imageSize: "L'image est trop volumineuse (4 Mo maximum).",
 };
 
 const PT: MiaWidgetLabels = {
@@ -230,6 +272,13 @@ const PT: MiaWidgetLabels = {
   cancel: 'Cancelar',
   citations: 'Fontes',
   newChat: 'Nova conversa',
+  attachImage: 'Anexar imagem',
+  removeImage: 'Remover imagem',
+  startVoice: 'Gravar mensagem de voz',
+  stopVoice: 'Parar gravação',
+  transcribing: 'Transcrevendo…',
+  imageType: 'Apenas imagens PNG, JPEG, WebP ou GIF são suportadas.',
+  imageSize: 'A imagem é demasiado grande (máximo 4 MB).',
 };
 
 const UK: MiaWidgetLabels = {
@@ -260,6 +309,13 @@ const UK: MiaWidgetLabels = {
   cancel: 'Скасувати',
   citations: 'Джерела',
   newChat: 'Новий чат',
+  attachImage: 'Прикріпити зображення',
+  removeImage: 'Видалити зображення',
+  startVoice: 'Записати голосове повідомлення',
+  stopVoice: 'Зупинити запис',
+  transcribing: 'Розпізнаємо мовлення…',
+  imageType: 'Підтримуються лише зображення PNG, JPEG, WebP або GIF.',
+  imageSize: 'Зображення завелике (максимум 4 МБ).',
 };
 
 const PL: MiaWidgetLabels = {
@@ -290,6 +346,13 @@ const PL: MiaWidgetLabels = {
   cancel: 'Anuluj',
   citations: 'Źródła',
   newChat: 'Nowy czat',
+  attachImage: 'Dołącz obraz',
+  removeImage: 'Usuń obraz',
+  startVoice: 'Nagraj wiadomość głosową',
+  stopVoice: 'Zatrzymaj nagrywanie',
+  transcribing: 'Transkrypcja…',
+  imageType: 'Obsługiwane są tylko obrazy PNG, JPEG, WebP lub GIF.',
+  imageSize: 'Obraz jest za duży (maksymalnie 4 MB).',
 };
 
 const TR: MiaWidgetLabels = {
@@ -320,6 +383,13 @@ const TR: MiaWidgetLabels = {
   cancel: 'İptal',
   citations: 'Kaynaklar',
   newChat: 'Yeni sohbet',
+  attachImage: 'Görsel ekle',
+  removeImage: 'Görseli kaldır',
+  startVoice: 'Sesli mesaj kaydet',
+  stopVoice: 'Kaydı durdur',
+  transcribing: 'Yazıya dökülüyor…',
+  imageType: 'Yalnızca PNG, JPEG, WebP veya GIF görseller desteklenir.',
+  imageSize: 'Görsel çok büyük (en fazla 4 MB).',
 };
 
 const IT: MiaWidgetLabels = {
@@ -350,6 +420,13 @@ const IT: MiaWidgetLabels = {
   cancel: 'Annulla',
   citations: 'Fonti',
   newChat: 'Nuova chat',
+  attachImage: 'Allega immagine',
+  removeImage: 'Rimuovi immagine',
+  startVoice: 'Registra un messaggio vocale',
+  stopVoice: 'Interrompi registrazione',
+  transcribing: 'Trascrizione…',
+  imageType: 'Sono supportate solo immagini PNG, JPEG, WebP o GIF.',
+  imageSize: "L'immagine è troppo grande (massimo 4 MB).",
 };
 
 const AR: MiaWidgetLabels = {
@@ -380,6 +457,13 @@ const AR: MiaWidgetLabels = {
   cancel: 'إلغاء',
   citations: 'المصادر',
   newChat: 'محادثة جديدة',
+  attachImage: 'إرفاق صورة',
+  removeImage: 'إزالة الصورة',
+  startVoice: 'تسجيل رسالة صوتية',
+  stopVoice: 'إيقاف التسجيل',
+  transcribing: 'جارٍ التفريغ النصي…',
+  imageType: 'الصور المدعومة هي PNG أو JPEG أو WebP أو GIF فقط.',
+  imageSize: 'الصورة كبيرة جدًا (الحد الأقصى 4 ميجابايت).',
 };
 
 const ZH: MiaWidgetLabels = {
@@ -410,6 +494,13 @@ const ZH: MiaWidgetLabels = {
   cancel: '取消',
   citations: '来源',
   newChat: '新对话',
+  attachImage: '附加图片',
+  removeImage: '移除图片',
+  startVoice: '录制语音消息',
+  stopVoice: '停止录音',
+  transcribing: '正在转写…',
+  imageType: '仅支持 PNG、JPEG、WebP 或 GIF 图片。',
+  imageSize: '图片过大（最大 4 MB）。',
 };
 
 const KO: MiaWidgetLabels = {
@@ -440,6 +531,13 @@ const KO: MiaWidgetLabels = {
   cancel: '취소',
   citations: '출처',
   newChat: '새 채팅',
+  attachImage: '이미지 첨부',
+  removeImage: '이미지 제거',
+  startVoice: '음성 메시지 녹음',
+  stopVoice: '녹음 중지',
+  transcribing: '변환 중…',
+  imageType: 'PNG, JPEG, WebP 또는 GIF 이미지만 지원됩니다.',
+  imageSize: '이미지가 너무 큽니다(최대 4MB).',
 };
 
 const JA: MiaWidgetLabels = {
@@ -470,6 +568,13 @@ const JA: MiaWidgetLabels = {
   cancel: 'キャンセル',
   citations: '出典',
   newChat: '新しいチャット',
+  attachImage: '画像を添付',
+  removeImage: '画像を削除',
+  startVoice: '音声メッセージを録音',
+  stopVoice: '録音を停止',
+  transcribing: '文字起こし中…',
+  imageType: '対応画像は PNG、JPEG、WebP、GIF のみです。',
+  imageSize: '画像が大きすぎます（最大 4 MB）。',
 };
 
 const TRANSLATIONS: Record<Exclude<WidgetLanguage, 'en'>, MiaWidgetLabels> = {

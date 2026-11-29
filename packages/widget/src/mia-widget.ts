@@ -22,6 +22,7 @@ import { WIDGET_STYLES } from './styles.js';
 import type {
   MiaWidgetConfig,
   WidgetCitationItem,
+  WidgetImageAttachment,
   WidgetLeadSummary,
   WidgetMessageItem,
 } from './types.js';
@@ -29,6 +30,85 @@ import type {
 const DEFAULT_ACCENT = '#6d5dfc';
 const TYPING_DEBOUNCE_MS = 450;
 const TYPING_THROTTLE_MS = 1_500;
+/** Mirrors `@mia/core` exactly: raster images only, never SVG. */
+const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'] as const;
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+
+/** Hard cap on simultaneous images in one composer turn (matches the server-side allowance). */
+const MAX_IMAGES_PER_MESSAGE = 4;
+/** Safety valve so a forgotten recording cannot hold the microphone forever. */
+const MAX_RECORDING_MS = 60_000;
+const RECORDER_MIME_CANDIDATES = [
+  'audio/webm;codecs=opus',
+  'audio/webm',
+  'audio/ogg;codecs=opus',
+  'audio/mp4',
+] as const;
+
+/** Parses `vision="true|false"`; an absent attribute means "let the server decide". */
+function parseToggleAttribute(value: string | null): boolean | undefined {
+  return value === null ? undefined : value !== 'false';
+}
+
+function isAllowedImageType(value: string): boolean {
+  return (ALLOWED_IMAGE_TYPES as readonly string[]).includes(value);
+}
+
+/** Base64-encodes bytes in chunks so large images never blow the call stack. */
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
+  }
+  return btoa(binary);
+}
+
+/** Accepts only raster data URLs whose header matches the declared MIME type and byte budget. */
+function normalizeWidgetImage(value: unknown): WidgetImageAttachment | null {
+  if (value === null || typeof value !== 'object') return null;
+  const record = value as Partial<WidgetImageAttachment>;
+  if (record.kind !== 'image') return null;
+  const mimeType = typeof record.mimeType === 'string' ? record.mimeType.trim().toLowerCase() : '';
+  if (!isAllowedImageType(mimeType)) return null;
+  const dataUrl = typeof record.dataUrl === 'string' ? record.dataUrl.trim() : '';
+  const prefix = `data:${mimeType};base64,`;
+  if (!dataUrl.startsWith(prefix)) return null;
+  const payload = dataUrl.slice(prefix.length);
+  if (payload === '' || !/^[A-Za-z0-9+/]+={0,2}$/u.test(payload)) return null;
+  // 4 base64 chars encode 3 bytes; reject oversized payloads before they hit the network.
+  if (Math.floor((payload.length * 3) / 4) > MAX_IMAGE_BYTES) return null;
+  const name = typeof record.name === 'string' ? record.name.trim().slice(0, 80) : '';
+  return {
+    kind: 'image',
+    mimeType,
+    dataUrl,
+    ...(name !== '' ? { name } : {}),
+  };
+}
+
+function pickRecorderMimeType(): string | undefined {
+  if (typeof MediaRecorder === 'undefined') return undefined;
+  const probe = (MediaRecorder as unknown as { isTypeSupported?: (type: string) => boolean }).isTypeSupported;
+  if (typeof probe !== 'function') return undefined;
+  for (const candidate of RECORDER_MIME_CANDIDATES) {
+    try {
+      if (probe(candidate)) return candidate;
+    } catch {
+      // Ignore engines that throw on unknown codec probes.
+    }
+  }
+  return undefined;
+}
+
+function audioExtensionFor(mimeType: string): string {
+  const normalized = mimeType.toLowerCase();
+  if (normalized.includes('ogg')) return 'ogg';
+  if (normalized.includes('mp4') || normalized.includes('m4a')) return 'm4a';
+  if (normalized.includes('mpeg') || normalized.includes('mp3')) return 'mp3';
+  if (normalized.includes('wav')) return 'wav';
+  return 'webm';
+}
 
 interface UiMessage extends WidgetMessageItem {
   retry?: boolean;
@@ -40,6 +120,20 @@ interface SessionResponse {
   lang?: string;
   activeLead?: unknown;
   quickReplies?: unknown;
+  voiceEnabled?: unknown;
+  visionEnabled?: unknown;
+}
+
+interface BootstrapResponse {
+  voiceEnabled?: unknown;
+  visionEnabled?: unknown;
+}
+
+interface TranscribeResponse {
+  ok?: boolean;
+  text?: unknown;
+  lang?: unknown;
+  error?: unknown;
 }
 
 interface HistoryResponse {
@@ -175,6 +269,8 @@ export class MiaChatWidget extends HTMLElement {
       'lang',
       'quick-replies',
       'time-slots',
+      'vision',
+      'voice',
       'open',
     ];
   }
@@ -195,6 +291,10 @@ export class MiaChatWidget extends HTMLElement {
   private readonly inputEl: HTMLTextAreaElement;
   private readonly sendEl: HTMLButtonElement;
   private readonly requestEl: HTMLButtonElement;
+  private readonly visionEl: HTMLButtonElement;
+  private readonly voiceEl: HTMLButtonElement;
+  private readonly fileEl: HTMLInputElement;
+  private readonly attachmentsEl: HTMLElement;
   private readonly leadFormEl: HTMLFormElement;
   private readonly escalationFormEl: HTMLFormElement;
   private readonly leadErrorEl: HTMLElement;
@@ -224,6 +324,14 @@ export class MiaChatWidget extends HTMLElement {
   private toolStatusSeen = false;
   private localMessageId = 0;
   private connectGeneration = 0;
+  /** Live capability flags reported by the server (HTML attributes override them). */
+  private capabilities = { voice: false, vision: false };
+  private pendingImage: WidgetImageAttachment | null = null;
+  private recorder: MediaRecorder | null = null;
+  private recorderStream: MediaStream | null = null;
+  private recorderStopIntent = true;
+  private recordingTimer: ReturnType<typeof setTimeout> | null = null;
+  private voiceBusy = false;
 
   constructor() {
     super();
@@ -330,6 +438,18 @@ export class MiaChatWidget extends HTMLElement {
     this.requestEl = element('button', 'mia-request', this.labels.leaveRequest);
     this.requestEl.type = 'button';
     this.requestEl.dataset.action = 'open-lead-form';
+    this.visionEl = element('button', 'mia-tool mia-image mia-hidden', '📷');
+    this.visionEl.type = 'button';
+    this.visionEl.dataset.action = 'pick-image';
+    this.voiceEl = element('button', 'mia-tool mia-voice mia-hidden', '🎤');
+    this.voiceEl.type = 'button';
+    this.voiceEl.dataset.action = 'toggle-voice';
+    this.voiceEl.setAttribute('aria-pressed', 'false');
+    this.fileEl = element('input', 'mia-file');
+    this.fileEl.type = 'file';
+    this.fileEl.accept = ALLOWED_IMAGE_TYPES.join(',');
+    this.fileEl.tabIndex = -1;
+    this.fileEl.setAttribute('aria-hidden', 'true');
     this.inputEl = element('textarea', 'mia-input');
     this.inputEl.rows = 1;
     this.inputEl.placeholder = this.labels.placeholder;
@@ -339,7 +459,12 @@ export class MiaChatWidget extends HTMLElement {
     this.sendEl.dataset.action = 'send';
     this.sendEl.setAttribute('aria-label', this.labels.send);
     this.sendEl.title = this.labels.send;
-    composer.append(this.requestEl, this.inputEl, this.sendEl);
+    composer.append(this.requestEl, this.visionEl, this.voiceEl, this.inputEl, this.sendEl);
+
+    this.attachmentsEl = element('div', 'mia-attachments mia-hidden');
+    this.attachmentsEl.dataset.role = 'attachments';
+    const composerWrap = element('div', 'mia-composer-wrap');
+    composerWrap.append(this.attachmentsEl, composer, this.fileEl);
 
     this.panelEl.append(
       header,
@@ -348,7 +473,7 @@ export class MiaChatWidget extends HTMLElement {
       this.leadFormEl,
       this.escalationFormEl,
       this.typingEl,
-      composer,
+      composerWrap,
     );
     this.shadow.append(this.fabEl, this.panelEl);
 
@@ -378,15 +503,23 @@ export class MiaChatWidget extends HTMLElement {
     else this.open();
   }
 
-  async sendMessage(text: string): Promise<void> {
+  /**
+   * Sends a message (optionally image-only). Images are re-validated client-side: unknown kinds,
+   * non-raster MIME types, mismatched data URL headers and oversized payloads are dropped.
+   */
+  async sendMessage(text: string, attachments: readonly WidgetImageAttachment[] = []): Promise<void> {
     const value = typeof text === 'string' ? text.trim() : '';
-    if (value === '') return;
+    const images = (Array.isArray(attachments) ? attachments : [])
+      .map((item) => normalizeWidgetImage(item))
+      .filter((item): item is WidgetImageAttachment => item !== null)
+      .slice(0, MAX_IMAGES_PER_MESSAGE);
+    if (value === '' && images.length === 0) return;
     await this.ready;
     if (!this.sessionToken) {
       this.showError(this.labels.error);
       return;
     }
-    await this.dispatchMessage(value);
+    await this.dispatchMessage(value, images);
   }
 
   async resetSession(): Promise<void> {
@@ -491,6 +624,7 @@ export class MiaChatWidget extends HTMLElement {
     this.connected = false;
     this.abortActiveStream();
     this.clearTypingTimer();
+    this.stopVoice(false);
   }
 
   attributeChangedCallback(name: string, _oldValue: string | null, newValue: string | null): void {
@@ -527,6 +661,12 @@ export class MiaChatWidget extends HTMLElement {
       case 'time-slots':
         patch.timeSlots = parseTimeSlots(newValue);
         break;
+      case 'vision':
+        patch.vision = parseToggleAttribute(newValue);
+        break;
+      case 'voice':
+        patch.voice = parseToggleAttribute(newValue);
+        break;
       case 'open':
         patch.open = newValue !== null;
         break;
@@ -561,6 +701,8 @@ export class MiaChatWidget extends HTMLElement {
         lang,
         quickReplies: parseQuickReplies(this.getAttribute('quick-replies')),
         timeSlots: parseTimeSlots(this.getAttribute('time-slots')),
+        vision: parseToggleAttribute(this.getAttribute('vision')),
+        voice: parseToggleAttribute(this.getAttribute('voice')),
         open: false,
       },
     };
@@ -619,6 +761,9 @@ export class MiaChatWidget extends HTMLElement {
       this.autoGrow();
       this.scheduleTyping();
     });
+    this.fileEl.addEventListener('change', () => {
+      void this.handleFileSelected();
+    });
     this.panelEl.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') this.close();
     });
@@ -670,6 +815,15 @@ export class MiaChatWidget extends HTMLElement {
         this.toggleCitationExcerpt(trigger);
         return;
       }
+      case 'pick-image':
+        this.fileEl.click();
+        return;
+      case 'toggle-voice':
+        void this.toggleVoice();
+        return;
+      case 'remove-image':
+        this.clearPendingImage();
+        return;
       default:
         return;
     }
@@ -696,6 +850,9 @@ export class MiaChatWidget extends HTMLElement {
     this.sendEl.title = this.labels.send;
     this.requestEl.textContent = this.labels.leaveRequest;
     this.fabEl.setAttribute('aria-label', this.config.title);
+    this.visionEl.setAttribute('aria-label', this.labels.attachImage);
+    this.visionEl.title = this.labels.attachImage;
+    this.updateVoiceButton();
 
     const newChatButton = this.shadow.querySelector<HTMLElement>('.mia-new-chat');
     if (newChatButton) {
@@ -714,6 +871,8 @@ export class MiaChatWidget extends HTMLElement {
     }
     this.renderQuickReplies();
     this.renderTimeSlots();
+    this.renderAttachmentBar();
+    this.refreshMultimodalUi();
   }
 
   private autoGrow(): void {
@@ -746,6 +905,12 @@ export class MiaChatWidget extends HTMLElement {
       this.sessionId = typeof session.sessionId === 'string' ? session.sessionId : null;
       this.writeStoredToken(session.sessionToken);
       if (typeof session.lang === 'string') this.applyServerLanguage(session.lang);
+      this.capabilities = {
+        voice: session.voiceEnabled === true,
+        vision: session.visionEnabled === true,
+      };
+      await this.loadCapabilities(generation);
+      if (generation !== this.connectGeneration) return;
 
       const quickReplies = Array.isArray(session.quickReplies)
         ? session.quickReplies.filter((item): item is string => typeof item === 'string')
@@ -767,6 +932,24 @@ export class MiaChatWidget extends HTMLElement {
     } catch (error) {
       if (generation !== this.connectGeneration) return;
       this.showError(error instanceof Error && error.message !== '' ? `${this.labels.error}` : this.labels.error);
+    }
+  }
+
+  private async loadCapabilities(generation: number): Promise<void> {
+    try {
+      const response = await fetch(this.url('/api/widget/bootstrap'));
+      if (generation !== this.connectGeneration) return;
+      if (!response.ok) return;
+      const payload = (await response.json()) as BootstrapResponse;
+      if (generation !== this.connectGeneration) return;
+      // The bootstrap endpoint is authoritative: it reflects live server config (STT key, vision flag).
+      if (typeof payload.voiceEnabled === 'boolean') this.capabilities.voice = payload.voiceEnabled;
+      if (typeof payload.visionEnabled === 'boolean') this.capabilities.vision = payload.visionEnabled;
+    } catch {
+      // Non-fatal: keep the flags reported by the session response.
+    } finally {
+      // Always repaint, so a failed probe still falls back to the session-reported flags.
+      if (generation === this.connectGeneration) this.refreshMultimodalUi();
     }
   }
 
@@ -819,13 +1002,18 @@ export class MiaChatWidget extends HTMLElement {
 
   private async sendCurrent(): Promise<void> {
     const value = this.inputEl.value.trim();
-    if (value === '') return;
+    const image = this.pendingImage;
+    if (value === '' && image === null) return;
     this.inputEl.value = '';
     this.autoGrow();
-    await this.sendMessage(value);
+    this.clearPendingImage();
+    await this.sendMessage(value, image ? [image] : []);
   }
 
-  private async dispatchMessage(value: string): Promise<void> {
+  private async dispatchMessage(
+    value: string,
+    attachments: readonly WidgetImageAttachment[] = [],
+  ): Promise<void> {
     if (!this.sessionToken) {
       this.showError(this.labels.error);
       return;
@@ -846,6 +1034,7 @@ export class MiaChatWidget extends HTMLElement {
       role: 'user',
       content: value,
       createdAt: new Date().toISOString(),
+      ...(attachments[0] ? { image: attachments[0] } : {}),
     });
     this.renderMessages();
     this.clearTypingTimer();
@@ -858,7 +1047,11 @@ export class MiaChatWidget extends HTMLElement {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${this.sessionToken}`,
         },
-        body: JSON.stringify({ message: value, lang: this.config.lang }),
+        body: JSON.stringify({
+          message: value,
+          lang: this.config.lang,
+          ...(attachments.length > 0 ? { attachments } : {}),
+        }),
         signal: this.abortController.signal,
       });
 
@@ -1145,8 +1338,16 @@ export class MiaChatWidget extends HTMLElement {
     const wrapper = element('div', `mia-msg mia-${message.role}`);
     wrapper.dataset.messageId = message.id;
     const bubble = element('div', 'mia-bubble');
-    if (message.streaming) bubble.textContent = message.content;
-    else bubble.appendChild(renderSafeMarkdown(message.content));
+    if (message.image) {
+      const image = element('img', 'mia-bubble-image');
+      image.src = message.image.dataUrl;
+      image.alt = message.image.name ?? this.labels.attachImage;
+      bubble.appendChild(image);
+    }
+    if (message.content !== '') {
+      if (message.streaming) bubble.appendChild(document.createTextNode(message.content));
+      else bubble.appendChild(renderSafeMarkdown(message.content));
+    }
     wrapper.appendChild(bubble);
 
     if (message.citations && message.citations.length > 0) {
@@ -1438,6 +1639,317 @@ export class MiaChatWidget extends HTMLElement {
     } catch {
       errorEl.textContent = this.labels.error;
       return false;
+    }
+  }
+
+  /* ------------------------------- multimodal (vision & voice) ------------------------------- */
+
+  /**
+   * Shows/hides the camera + microphone buttons. Explicit HTML attributes (`vision` / `voice`)
+   * win over live server capabilities; both default to hidden when the server reports nothing.
+   */
+  private isVisionEnabled(): boolean {
+    return this.config.vision ?? this.capabilities.vision;
+  }
+
+  private isVoiceEnabled(): boolean {
+    return this.config.voice ?? this.capabilities.voice;
+  }
+
+  private refreshMultimodalUi(): void {
+    const visionEnabled = this.isVisionEnabled();
+    this.visionEl.classList.toggle('mia-hidden', !visionEnabled);
+    if (!visionEnabled) this.clearPendingImage();
+
+    const voiceEnabled = this.isVoiceEnabled();
+    this.voiceEl.classList.toggle('mia-hidden', !voiceEnabled);
+    if (!voiceEnabled) this.stopVoice(false);
+    this.updateVoiceButton();
+    this.renderAttachmentBar();
+  }
+
+  private updateVoiceButton(): void {
+    const recording = this.recorder !== null;
+    this.voiceEl.textContent = recording ? '⏹' : '🎤';
+    this.voiceEl.setAttribute('aria-pressed', recording ? 'true' : 'false');
+    const label = recording ? this.labels.stopVoice : this.labels.startVoice;
+    this.voiceEl.setAttribute('aria-label', label);
+    this.voiceEl.title = label;
+  }
+
+  private async handleFileSelected(): Promise<void> {
+    const file = this.fileEl.files?.[0] ?? null;
+    // Always reset the input so re-picking the same file still fires `change`.
+    this.fileEl.value = '';
+    if (!file) return;
+
+    const mimeType = (file.type ?? '').trim().toLowerCase();
+    if (!isAllowedImageType(mimeType)) {
+      this.showError(this.labels.imageType);
+      return;
+    }
+    if (file.size === 0) {
+      this.showError(this.labels.imageType);
+      return;
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      this.showError(this.labels.imageSize);
+      return;
+    }
+
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (bytes.byteLength === 0) {
+        this.showError(this.labels.imageType);
+        return;
+      }
+      if (bytes.byteLength > MAX_IMAGE_BYTES) {
+        this.showError(this.labels.imageSize);
+        return;
+      }
+      const image = normalizeWidgetImage({
+        kind: 'image',
+        mimeType,
+        dataUrl: `data:${mimeType};base64,${bytesToBase64(bytes)}`,
+        name: file.name,
+      });
+      if (!image) {
+        this.showError(this.labels.imageType);
+        return;
+      }
+      this.pendingImage = image;
+      this.renderAttachmentBar();
+    } catch {
+      this.showError(this.labels.imageType);
+    }
+  }
+
+  private clearPendingImage(): void {
+    if (this.pendingImage === null) return;
+    this.pendingImage = null;
+    this.renderAttachmentBar();
+  }
+
+  private renderAttachmentBar(): void {
+    const image = this.pendingImage;
+    if (!image) {
+      this.attachmentsEl.replaceChildren();
+      this.attachmentsEl.classList.add('mia-hidden');
+      return;
+    }
+    const chip = element('div', 'mia-attachment');
+    chip.dataset.mimeType = image.mimeType;
+
+    const preview = element('img');
+    preview.src = image.dataUrl;
+    preview.alt = image.name ?? this.labels.attachImage;
+
+    const meta = element(
+      'span',
+      'mia-attachment-name',
+      image.name ?? this.labels.attachImage,
+    );
+
+    const remove = element('button', undefined, '×');
+    remove.type = 'button';
+    remove.dataset.action = 'remove-image';
+    remove.setAttribute('aria-label', this.labels.removeImage);
+    remove.title = this.labels.removeImage;
+
+    chip.append(preview, meta, remove);
+    this.attachmentsEl.replaceChildren(chip);
+    this.attachmentsEl.classList.remove('mia-hidden');
+  }
+
+  /** Returns `true` while a recording is active (used by tests and the UI state). */
+  private get isRecording(): boolean {
+    return this.recorder !== null;
+  }
+
+  private async toggleVoice(): Promise<void> {
+    // A hidden button must never touch the microphone, even if a synthetic click slips through.
+    if (!this.isVoiceEnabled() && this.recorder === null) return;
+    if (this.isRecording) {
+      this.stopVoice(true);
+      return;
+    }
+    await this.startVoice();
+  }
+
+  private mediaRecorderSupported(): boolean {
+    return (
+      typeof MediaRecorder !== 'undefined' &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.mediaDevices?.getUserMedia === 'function'
+    );
+  }
+
+  private async startVoice(): Promise<void> {
+    if (this.voiceBusy || this.recorder !== null) return;
+    if (!this.mediaRecorderSupported()) {
+      this.showError(this.labels.error);
+      return;
+    }
+
+    this.voiceBusy = true;
+    this.voiceEl.disabled = true;
+    let stream: MediaStream | null = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Guard against a concurrent stop/disconnect while the permission prompt was open.
+      if (!this.connected || this.voiceEl.classList.contains('mia-hidden')) {
+        this.releaseStream(stream);
+        return;
+      }
+      if (this.recorder !== null) {
+        this.releaseStream(stream);
+        return;
+      }
+
+      const mimeType = pickRecorderMimeType();
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      this.recorder = recorder;
+      this.recorderStream = stream;
+      this.recorderStopIntent = true;
+
+      const chunks: Blob[] = [];
+      const recorderMime = recorder.mimeType || mimeType || 'audio/webm';
+
+      recorder.addEventListener('dataavailable', (event) => {
+        const data = (event as BlobEvent).data;
+        if (data && data.size > 0) chunks.push(data);
+      });
+      recorder.addEventListener('stop', () => {
+        const transcribe = this.recorderStopIntent;
+        if (this.recorder === recorder) {
+          this.recorder = null;
+          this.recorderStopIntent = true;
+          this.releaseRecorderStream();
+          this.updateVoiceButton();
+        }
+        if (!transcribe) return;
+        void this.finishRecording(chunks, recorderMime);
+      });
+      recorder.addEventListener('error', () => {
+        if (this.recorder === recorder) {
+          this.recorder = null;
+          this.releaseRecorderStream();
+          this.updateVoiceButton();
+        }
+        this.showError(this.labels.error);
+      });
+
+      recorder.start();
+      this.recordingTimer = setTimeout(() => {
+        this.recordingTimer = null;
+        this.stopVoice(true);
+      }, MAX_RECORDING_MS);
+      this.updateVoiceButton();
+    } catch {
+      if (stream) this.releaseStream(stream);
+      this.showError(this.labels.error);
+    } finally {
+      this.voiceBusy = false;
+      this.voiceEl.disabled = false;
+    }
+  }
+
+  /** Stops the recorder; `transcribe=false` discards the audio (capability revoked / teardown). */
+  private stopVoice(transcribe: boolean): void {
+    const recorder = this.recorder;
+    if (!recorder) return;
+    this.recorderStopIntent = transcribe;
+    try {
+      if (recorder.state !== 'inactive') recorder.stop();
+    } catch {
+      // Recorder already torn down; release the microphone regardless.
+      if (this.recorder === recorder) this.recorder = null;
+      this.releaseRecorderStream();
+      this.updateVoiceButton();
+    }
+  }
+
+  private releaseRecorderStream(): void {
+    if (this.recordingTimer !== null) {
+      clearTimeout(this.recordingTimer);
+      this.recordingTimer = null;
+    }
+    const stream = this.recorderStream;
+    this.recorderStream = null;
+    if (stream) this.releaseStream(stream);
+  }
+
+  private releaseStream(stream: MediaStream): void {
+    let tracks: MediaStreamTrack[] = [];
+    try {
+      tracks = stream.getTracks();
+    } catch {
+      return;
+    }
+    for (const track of tracks) {
+      try {
+        track.stop();
+      } catch {
+        // Already stopped.
+      }
+    }
+  }
+
+  private async finishRecording(chunks: Blob[], mimeType: string): Promise<void> {
+    if (chunks.length === 0) {
+      this.showError(this.labels.error);
+      return;
+    }
+    const blob = chunks.length === 1 ? chunks[0]! : new Blob(chunks, { type: mimeType });
+    await this.transcribeAudio(blob);
+  }
+
+  private async transcribeAudio(blob: Blob): Promise<void> {
+    const token = this.sessionToken;
+    if (!token) {
+      this.showError(this.labels.error);
+      return;
+    }
+    const generation = this.connectGeneration;
+    this.showTyping(true);
+    try {
+      const mimeType = blob.type.trim().toLowerCase() || 'audio/webm';
+      const form = new FormData();
+      form.append('audio', blob, `voice.${audioExtensionFor(mimeType)}`);
+      const response = await fetch(this.url('/api/widget/transcribe'), {
+        method: 'POST',
+        // Never set Content-Type manually: the multipart boundary is generated by the browser.
+        headers: { 'X-MIA-Session-Token': token },
+        body: form,
+      });
+      if (generation !== this.connectGeneration) return;
+
+      let data: TranscribeResponse = {};
+      try {
+        data = (await response.json()) as TranscribeResponse;
+      } catch {
+        data = {};
+      }
+      if (!response.ok || data.ok !== true) {
+        const message =
+          typeof data.error === 'string' && data.error !== '' ? data.error : this.labels.error;
+        this.showError(message);
+        return;
+      }
+      const transcript = typeof data.text === 'string' ? data.text.trim() : '';
+      if (transcript === '') {
+        this.showError(this.labels.error);
+        return;
+      }
+      this.showTyping(false);
+      const current = this.inputEl.value.trim();
+      this.inputEl.value = current === '' ? transcript : `${current} ${transcript}`;
+      this.autoGrow();
+      await this.sendCurrent();
+    } catch {
+      if (generation === this.connectGeneration) this.showError(this.labels.error);
+    } finally {
+      if (generation === this.connectGeneration) this.showTyping(false);
     }
   }
 

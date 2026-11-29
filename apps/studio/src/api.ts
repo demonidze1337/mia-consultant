@@ -10,6 +10,8 @@ import type {
   OverviewResponse,
   SimulationResponse,
   SinkConnectionResult,
+  SttPatch,
+  SttTestResult,
   StudioConfig,
 } from './api-types.js';
 
@@ -87,6 +89,12 @@ export const api = {
     request<LlmTestResult>('/api/studio/test-llm', {
       method: 'POST',
       body: JSON.stringify({ llm }),
+    }),
+
+  testSttConnection: (stt: SttPatch) =>
+    request<SttTestResult>('/api/studio/test-stt', {
+      method: 'POST',
+      body: JSON.stringify({ stt }),
     }),
 
   testIntegration: (sinkId?: string) =>

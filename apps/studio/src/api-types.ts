@@ -19,6 +19,21 @@ export interface LlmConfig {
   temperature: number;
   maxTokens: number;
   requestTimeoutMs: number;
+  /** `false` marks a text-only model: the widget hides image uploads. */
+  supportsVision?: boolean;
+  apiKey: SecretStatus;
+}
+
+export type SttProviderId = 'whisper_local' | 'openai_compat' | 'custom';
+
+export interface SttConfig {
+  enabled: boolean;
+  provider: SttProviderId;
+  baseUrl: string;
+  model: string;
+  language?: string;
+  timeoutMs: number;
+  maxAudioBytes: number;
   apiKey: SecretStatus;
 }
 
@@ -127,6 +142,7 @@ export interface StudioIntegrations {
 
 export interface StudioConfig {
   llm: LlmConfig;
+  stt: SttConfig;
   persona: PersonaConfig;
   widget: WidgetAppearance;
   buffer: BufferLimits;
@@ -148,11 +164,24 @@ export interface LlmPatch {
   temperature?: number;
   maxTokens?: number;
   requestTimeoutMs?: number;
+  supportsVision?: boolean;
+  apiKey?: string;
+}
+
+export interface SttPatch {
+  enabled?: boolean;
+  provider?: SttProviderId;
+  baseUrl?: string;
+  model?: string;
+  language?: string;
+  timeoutMs?: number;
+  maxAudioBytes?: number;
   apiKey?: string;
 }
 
 export interface ConfigPatch {
   llm?: LlmPatch;
+  stt?: SttPatch;
   persona?: Partial<PersonaConfig>;
   widget?: Partial<WidgetAppearance>;
   buffer?: Partial<BufferLimits>;
@@ -168,6 +197,12 @@ export interface LlmTestResult {
   message: string;
   latencyMs: number;
   model?: string;
+}
+
+export interface SttTestResult {
+  ok: boolean;
+  message: string;
+  latencyMs: number;
 }
 
 export interface SinkConnectionResult {

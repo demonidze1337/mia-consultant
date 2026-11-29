@@ -23,11 +23,13 @@
 import type {
   BufferLimitsConfig,
   ChannelId,
+  ChatAttachment,
   SessionRecord,
   SupportedLanguage,
   SystemAlertEvent,
 } from './contracts.js';
 import type { MiaStorage } from './storage.js';
+import { MAX_ATTACHMENTS_PER_MESSAGE } from './validation.js';
 
 export type BufferPushRejectionReason = 'banned' | 'daily_limit' | 'empty' | 'too_long';
 
@@ -37,6 +39,8 @@ export interface BufferPushInput {
   text: string;
   /** Optional client language hint (browser `navigator.language`). */
   lang?: SupportedLanguage;
+  /** Validated image attachments; an image-only message may carry empty text. */
+  attachments?: ChatAttachment[];
   /** A typing signal accompanying the message; extends the debounce window. */
   typing?: boolean;
   meta?: Record<string, unknown>;
@@ -67,6 +71,8 @@ export interface BufferedMessage {
   /** Epoch milliseconds when the message entered the buffer. */
   at: number;
   typing: boolean;
+  /** Attachments travel with the buffered turn and are flattened at flush time. */
+  attachments?: ChatAttachment[];
   meta?: Record<string, unknown>;
 }
 
@@ -289,8 +295,11 @@ export class SmartMessageBuffer {
     const sessionId = input.sessionId.trim();
     const now = this.now();
     const text = typeof input.text === 'string' ? input.text.trim() : '';
+    const attachments = Array.isArray(input.attachments)
+      ? input.attachments.slice(0, MAX_ATTACHMENTS_PER_MESSAGE).map((attachment) => ({ ...attachment }))
+      : [];
 
-    if (text === '') {
+    if (text === '' && attachments.length === 0) {
       return { accepted: false, sessionId, reason: 'empty' };
     }
     if (text.length > MAX_SINGLE_MESSAGE_CHARS) {
@@ -354,6 +363,7 @@ export class SmartMessageBuffer {
       text,
       at: now,
       typing: input.typing === true,
+      ...(attachments.length > 0 ? { attachments } : {}),
       ...(input.meta === undefined ? {} : { meta: { ...input.meta } }),
     };
     state.queue.push(message);

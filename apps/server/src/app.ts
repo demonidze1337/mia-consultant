@@ -25,11 +25,13 @@ import {
   MiaStorage,
   SessionTokenService,
   SmartMessageBuffer,
+  SttClient,
   createLLMClient,
 } from '@mia/core';
 import type {
   BufferLimitsConfig,
   LLMClient,
+  LLMConfig,
   LLMConnectionTestResult,
   ValidationLimitsConfig,
 } from '@mia/core';
@@ -91,6 +93,7 @@ export interface MiaAppHandle extends Hono {
   engine: MiaEngine;
   coordinator: WidgetChatCoordinator;
   tokenService: SessionTokenService;
+  stt: SttClient;
   getConfig: () => MiaRuntimeConfig;
   getDispatcher: () => LeadSinkDispatcher;
   telegramBot: TelegramBotHandle | null;
@@ -98,7 +101,10 @@ export interface MiaAppHandle extends Hono {
 }
 
 class ReloadableLLMClient implements LLMClient {
-  constructor(public current: LLMClient) {}
+  constructor(
+    public current: LLMClient,
+    public config: LLMConfig,
+  ) {}
 
   streamChat(request: Parameters<LLMClient['streamChat']>[0], signal?: AbortSignal) {
     return this.current.streamChat(request, signal);
@@ -106,6 +112,14 @@ class ReloadableLLMClient implements LLMClient {
 
   testConnection(signal?: AbortSignal): Promise<LLMConnectionTestResult> {
     return this.current.testConnection(signal);
+  }
+
+  /**
+   * The engine reads `getConfig().supportsVision` on every turn. Without this forwarder the
+   * wrapper would hide the capability and every model would be treated as vision-capable.
+   */
+  getConfig(): LLMConfig {
+    return this.current.getConfig?.() ?? this.config;
   }
 }
 
@@ -184,7 +198,12 @@ export async function createMiaApp(options: CreateMiaAppOptions = {}): Promise<M
 
   const llm = new ReloadableLLMClient(
     options.llmClient ?? createLLMClient(currentConfig.llm),
+    currentConfig.llm,
   );
+
+  // One long-lived client: `updateConfig` swaps endpoints atomically on Studio saves, so in-flight
+  // transcriptions finish with the config they started with.
+  const stt = new SttClient(currentConfig.stt);
 
   let dispatcher =
     options.dispatcher ??
@@ -247,6 +266,11 @@ export async function createMiaApp(options: CreateMiaAppOptions = {}): Promise<M
     rateLimiter,
     allowedOrigins,
     defaultQuickReplies: quickReplies,
+    stt,
+    getMultimodalCapabilities: () => ({
+      voiceEnabled: currentConfig.stt.enabled,
+      visionEnabled: currentConfig.llm.supportsVision !== false,
+    }),
     trustProxyHeaders: env.MIA_TRUST_PROXY_HEADERS === 'true',
     onLeadEvent,
     onAdminAlert,
@@ -276,6 +300,8 @@ export async function createMiaApp(options: CreateMiaAppOptions = {}): Promise<M
       quickReplies.splice(0, quickReplies.length, ...next.widget.quickReplies);
       allowedOrigins.splice(0, allowedOrigins.length, ...next.allowedOrigins);
       if (!options.llmClient) llm.current = createLLMClient(next.llm);
+      llm.config = next.llm;
+      stt.updateConfig(next.stt);
       if (!options.dispatcher) {
         dispatcher = createIntegrationsDispatcher(next.integrations, {
           ...(options.transportFactory ? { transportFactory: options.transportFactory } : {}),
@@ -309,6 +335,7 @@ export async function createMiaApp(options: CreateMiaAppOptions = {}): Promise<M
           buffer,
           knowledge,
           adminUserIds: telegramAdminIds,
+          stt,
         },
         { onLeadEvent },
       )
@@ -405,6 +432,7 @@ export async function createMiaApp(options: CreateMiaAppOptions = {}): Promise<M
     engine,
     coordinator,
     tokenService,
+    stt,
     getConfig: () => currentConfig,
     getDispatcher,
     telegramBot,

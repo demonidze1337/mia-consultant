@@ -80,10 +80,17 @@ interface HandlerOverrides {
   history?: (init: RequestInit) => unknown;
   chat?: (body: Record<string, unknown>) => Response;
   leadAction?: (body: Record<string, unknown>) => unknown;
+  bootstrap?: () => unknown;
+  transcribe?: (init: RequestInit) => Response | Promise<Response>;
 }
 
 function baseHandler(overrides: HandlerOverrides = {}) {
   return (url: string, init: RequestInit): Response => {
+    if (url.endsWith('/api/widget/bootstrap')) {
+      return jsonResponse(
+        overrides.bootstrap?.() ?? { ok: true, voiceEnabled: false, visionEnabled: false },
+      );
+    }
     if (url.endsWith('/api/widget/session')) {
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
       return jsonResponse(
@@ -112,6 +119,11 @@ function baseHandler(overrides: HandlerOverrides = {}) {
       );
     }
     if (url.endsWith('/api/widget/typing')) return jsonResponse({ ok: true, scheduled: false });
+    if (url.endsWith('/api/widget/transcribe')) {
+      return (
+        overrides.transcribe?.(init) ?? jsonResponse({ ok: true, text: 'voice transcript', lang: 'en' })
+      );
+    }
     if (url.endsWith('/api/widget/lead-action')) {
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
       return jsonResponse(
@@ -911,5 +923,425 @@ describe('attributes and public methods', () => {
     expect(customElements.get('mia-chat-widget')).toBe(MiaChatWidget);
     registerMiaWidget();
     expect(customElements.get('mia-chat-widget')).toBe(MiaChatWidget);
+  });
+});
+
+describe('multimodal widget (vision & voice)', () => {
+  const PNG_SIGNATURE = new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  ]);
+
+  class FakeMediaRecorder extends EventTarget {
+    static instances: FakeMediaRecorder[] = [];
+    static isTypeSupported(type: string): boolean {
+      return type === 'audio/webm;codecs=opus' || type === 'audio/webm';
+    }
+
+    state: 'inactive' | 'recording' = 'inactive';
+    mimeType: string;
+
+    constructor(
+      readonly stream: MediaStream,
+      options?: { mimeType?: string },
+    ) {
+      super();
+      this.mimeType = options?.mimeType ?? 'audio/webm';
+      FakeMediaRecorder.instances.push(this);
+    }
+
+    start(): void {
+      this.state = 'recording';
+    }
+
+    stop(): void {
+      this.state = 'inactive';
+      const dataEvent = new Event('dataavailable') as Event & { data: Blob };
+      dataEvent.data = new Blob([new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x01])], {
+        type: this.mimeType,
+      });
+      this.dispatchEvent(dataEvent);
+      this.dispatchEvent(new Event('stop'));
+    }
+  }
+
+  function installMicrophone(): { stopTrack: ReturnType<typeof vi.fn>; getUserMedia: ReturnType<typeof vi.fn> } {
+    const stopTrack = vi.fn();
+    const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop: stopTrack }] }) as unknown as MediaStream);
+    Object.defineProperty(globalThis.navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    vi.stubGlobal('MediaRecorder', FakeMediaRecorder);
+    return { stopTrack, getUserMedia };
+  }
+
+  function pickFile(input: HTMLInputElement, file: File): void {
+    Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+    input.dispatchEvent(new Event('change'));
+  }
+
+  function imageButton(root: ShadowRoot): HTMLButtonElement {
+    const button = root.querySelector<HTMLButtonElement>('.mia-tool.mia-image');
+    if (!button) throw new Error('Image button missing');
+    return button;
+  }
+
+  function voiceButton(root: ShadowRoot): HTMLButtonElement {
+    const button = root.querySelector<HTMLButtonElement>('.mia-tool.mia-voice');
+    if (!button) throw new Error('Voice button missing');
+    return button;
+  }
+
+  afterEach(() => {
+    FakeMediaRecorder.instances = [];
+    delete (globalThis.navigator as unknown as { mediaDevices?: unknown }).mediaDevices;
+  });
+
+  it('shows the camera button only when the server reports vision support', async () => {
+    const disabled = await mount(baseHandler());
+    expect(imageButton(shadow(disabled.widget)).classList.contains('mia-hidden')).toBe(true);
+
+    const enabled = await mount(
+      baseHandler({
+        session: () => ({
+          sessionToken: 'token-v',
+          sessionId: 'sid-v',
+          lang: 'en',
+          activeLead: null,
+          quickReplies: [],
+          visionEnabled: true,
+          voiceEnabled: false,
+        }),
+        bootstrap: () => ({ ok: true, visionEnabled: true, voiceEnabled: false }),
+      }),
+    );
+    expect(imageButton(shadow(enabled.widget)).classList.contains('mia-hidden')).toBe(false);
+    expect(voiceButton(shadow(enabled.widget)).classList.contains('mia-hidden')).toBe(true);
+  });
+
+  it('falls back to session flags when the bootstrap capability probe fails', async () => {
+    const { widget } = await mount(
+      baseHandler({
+        session: () => ({
+          sessionToken: 'token-v',
+          sessionId: 'sid-v',
+          lang: 'en',
+          activeLead: null,
+          quickReplies: [],
+          visionEnabled: true,
+        }),
+        bootstrap: () => {
+          throw new Error('bootstrap down');
+        },
+      }),
+    );
+
+    expect(imageButton(shadow(widget)).classList.contains('mia-hidden')).toBe(false);
+  });
+
+  it('lets the vision/voice attributes override live server capabilities', async () => {
+    const { widget } = await mount(
+      baseHandler({
+        session: () => ({
+          sessionToken: 'token-v',
+          sessionId: 'sid-v',
+          lang: 'en',
+          activeLead: null,
+          quickReplies: [],
+          visionEnabled: true,
+          voiceEnabled: true,
+        }),
+      }),
+      { vision: 'false', voice: 'false' },
+    );
+
+    const root = shadow(widget);
+    expect(imageButton(root).classList.contains('mia-hidden')).toBe(true);
+    expect(voiceButton(root).classList.contains('mia-hidden')).toBe(true);
+
+    widget.setConfig({ vision: true, voice: true });
+    expect(imageButton(root).classList.contains('mia-hidden')).toBe(false);
+    expect(voiceButton(root).classList.contains('mia-hidden')).toBe(false);
+  });
+
+  it('rejects SVG and oversized images before attaching anything', async () => {
+    const { widget, calls } = await mount(
+      baseHandler({ bootstrap: () => ({ ok: true, visionEnabled: true, voiceEnabled: false }) }),
+    );
+    const root = shadow(widget);
+    const fileInput = root.querySelector<HTMLInputElement>('.mia-file');
+    if (!fileInput) throw new Error('File input missing');
+
+    pickFile(fileInput, new File(['<svg xmlns="http://www.w3.org/2000/svg"/>'], 'x.svg', { type: 'image/svg+xml' }));
+    await vi.waitFor(() => {
+      expect(root.textContent).toContain('Only PNG, JPEG, WebP or GIF images are supported.');
+    });
+    expect(root.querySelector('.mia-attachment')).toBeNull();
+    expect(root.querySelector('.mia-attachments')?.classList.contains('mia-hidden')).toBe(true);
+
+    pickFile(
+      fileInput,
+      new File([new Uint8Array(4 * 1024 * 1024 + 1)], 'big.png', { type: 'image/png' }),
+    );
+    await vi.waitFor(() => {
+      expect(root.textContent).toContain('The image is too large (maximum 4 MB).');
+    });
+    expect(root.querySelector('.mia-attachment')).toBeNull();
+    expect(calls.some((call) => call.url.endsWith('/api/widget/chat'))).toBe(false);
+  });
+
+  it('previews a valid PNG safely, allows removal and sends an image-only turn', async () => {
+    const { widget, calls } = await mount(
+      baseHandler({
+        bootstrap: () => ({ ok: true, visionEnabled: true, voiceEnabled: false }),
+        chat: (body) => {
+          const attachments = body.attachments as Array<Record<string, unknown>> | undefined;
+          expect(body.message).toBe('');
+          expect(attachments).toHaveLength(1);
+          return sseResponse([
+            { type: 'session', sessionId: 'sid-1', lang: 'en' },
+            { type: 'done', reply: 'Nice photo', lang: 'en', citations: [], activeLead: null },
+          ]);
+        },
+      }),
+    );
+    const root = shadow(widget);
+    const fileInput = root.querySelector<HTMLInputElement>('.mia-file');
+    const sendButton = root.querySelector<HTMLButtonElement>('.mia-send');
+    if (!fileInput || !sendButton) throw new Error('Composer nodes missing');
+
+    // Sending with an empty composer does nothing (no text, no image).
+    sendButton.click();
+    await Promise.resolve();
+    expect(calls.some((call) => call.url.endsWith('/api/widget/chat'))).toBe(false);
+
+    pickFile(fileInput, new File([PNG_SIGNATURE], '<img src=x onerror=alert(1)>.png', { type: 'image/png' }));
+    await vi.waitFor(() => {
+      expect(root.querySelector('.mia-attachment img')).not.toBeNull();
+    });
+
+    const preview = root.querySelector<HTMLImageElement>('.mia-attachment img');
+    expect(preview?.getAttribute('src')).toMatch(/^data:image\/png;base64,/u);
+    expect(preview?.getAttribute('onerror')).toBeNull();
+    const fileName = root.querySelector('.mia-attachment-name');
+    expect(fileName?.textContent).toBe('<img src=x onerror=alert(1)>.png');
+    expect(fileName?.querySelector('img')).toBeNull();
+
+    // Remove works and restores the hidden bar.
+    root.querySelector<HTMLButtonElement>('.mia-attachment button[data-action="remove-image"]')?.click();
+    expect(root.querySelector('.mia-attachment')).toBeNull();
+
+    pickFile(fileInput, new File([PNG_SIGNATURE], 'photo.png', { type: 'image/png' }));
+    await vi.waitFor(() => {
+      expect(root.querySelector('.mia-attachment img')).not.toBeNull();
+    });
+    sendButton.click();
+
+    await vi.waitFor(() => {
+      expect(calls.some((call) => call.url.endsWith('/api/widget/chat'))).toBe(true);
+    });
+    const chatCall = calls.find((call) => call.url.endsWith('/api/widget/chat'));
+    const body = JSON.parse(String(chatCall?.init.body)) as {
+      message: string;
+      attachments: Array<{ kind: string; mimeType: string; dataUrl: string }>;
+    };
+    expect(body.message).toBe('');
+    expect(body.attachments).toHaveLength(1);
+    expect(body.attachments[0]?.kind).toBe('image');
+    expect(body.attachments[0]?.mimeType).toBe('image/png');
+    expect(body.attachments[0]?.dataUrl).toBe(
+      `data:image/png;base64,${Buffer.from(PNG_SIGNATURE).toString('base64')}`,
+    );
+    expect(root.querySelector('.mia-msg.mia-user img.mia-bubble-image')).not.toBeNull();
+    expect(root.querySelector('.mia-attachment')).toBeNull();
+  });
+
+  it('drops forged attachments (wrong kind, non-raster MIME, mismatched data URL) from the public API', async () => {
+    const { widget, calls } = await mount(
+      baseHandler({ bootstrap: () => ({ ok: true, visionEnabled: true, voiceEnabled: false }) }),
+    );
+
+    await widget.sendMessage('Look at this', [
+      { kind: 'image', mimeType: 'image/svg+xml', dataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' },
+      { kind: 'file', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AAAA' },
+      { kind: 'image', mimeType: 'image/png', dataUrl: 'data:image/jpeg;base64,AAAA' },
+      { kind: 'image', mimeType: 'image/png', dataUrl: 'javascript:alert(1)' },
+    ] as never);
+
+    const chatCall = calls.find((call) => call.url.endsWith('/api/widget/chat'));
+    const body = JSON.parse(String(chatCall?.init.body)) as Record<string, unknown>;
+    expect(body.message).toBe('Look at this');
+    expect(body.attachments).toBeUndefined();
+  });
+
+  it('records audio, uploads it with X-MIA-Session-Token and sends the transcript', async () => {
+    const { stopTrack, getUserMedia } = installMicrophone();
+    let transcribeInit: RequestInit | null = null;
+    const { widget, calls } = await mount(
+      baseHandler({
+        session: () => ({
+          sessionToken: 'token-voice',
+          sessionId: 'sid-voice',
+          lang: 'ru',
+          activeLead: null,
+          quickReplies: [],
+          voiceEnabled: true,
+        }),
+        bootstrap: () => ({ ok: true, voiceEnabled: true, visionEnabled: false }),
+        transcribe: (init) => {
+          transcribeInit = init;
+          return jsonResponse({ ok: true, text: 'Нужна консультация', lang: 'ru' });
+        },
+        chat: (body) => {
+          expect(body.message).toBe('Нужна консультация');
+          return sseResponse([
+            { type: 'session', sessionId: 'sid-voice', lang: 'ru' },
+            { type: 'done', reply: 'Конечно', lang: 'ru', citations: [], activeLead: null },
+          ]);
+        },
+      }),
+    );
+    const root = shadow(widget);
+    const mic = voiceButton(root);
+    expect(mic.classList.contains('mia-hidden')).toBe(false);
+
+    mic.click();
+    await vi.waitFor(() => {
+      expect(mic.getAttribute('aria-pressed')).toBe('true');
+    });
+    expect(getUserMedia).toHaveBeenCalledWith({ audio: true });
+    expect(FakeMediaRecorder.instances).toHaveLength(1);
+    expect(FakeMediaRecorder.instances[0]?.state).toBe('recording');
+
+    mic.click();
+    await vi.waitFor(() => {
+      expect(calls.some((call) => call.url.endsWith('/api/widget/transcribe'))).toBe(true);
+    });
+
+    const headers = new Headers(transcribeInit?.headers as HeadersInit);
+    expect(headers.get('X-MIA-Session-Token')).toBe('token-voice');
+    expect(headers.has('Content-Type')).toBe(false);
+    const form = transcribeInit?.body as FormData;
+    expect(form).toBeInstanceOf(FormData);
+    expect(form.has('audio')).toBe(true);
+    expect(mic.getAttribute('aria-pressed')).toBe('false');
+    expect(stopTrack).toHaveBeenCalled();
+
+    await vi.waitFor(() => {
+      expect(calls.some((call) => call.url.endsWith('/api/widget/chat'))).toBe(true);
+    });
+    const chatCall = calls.find((call) => call.url.endsWith('/api/widget/chat'));
+    const chatBody = JSON.parse(String(chatCall?.init.body)) as Record<string, unknown>;
+    expect(chatBody.message).toBe('Нужна консультация');
+    expect(root.querySelector<HTMLTextAreaElement>('.mia-input')?.value).toBe('');
+  });
+
+  it('shows the server STT error and never auto-sends on transcription failure', async () => {
+    installMicrophone();
+    const { widget, calls } = await mount(
+      baseHandler({
+        session: () => ({
+          sessionToken: 'token-voice',
+          sessionId: 'sid-voice',
+          lang: 'en',
+          activeLead: null,
+          quickReplies: [],
+          voiceEnabled: true,
+        }),
+        bootstrap: () => ({ ok: true, voiceEnabled: true, visionEnabled: false }),
+        transcribe: () =>
+          jsonResponse({ ok: false, error: 'STT provider rejected the API key' }, 502),
+      }),
+    );
+    const root = shadow(widget);
+    const mic = voiceButton(root);
+
+    mic.click();
+    await vi.waitFor(() => {
+      expect(mic.getAttribute('aria-pressed')).toBe('true');
+    });
+    mic.click();
+
+    await vi.waitFor(() => {
+      expect(root.textContent).toContain('STT provider rejected the API key');
+    });
+    expect(calls.some((call) => call.url.endsWith('/api/widget/chat'))).toBe(false);
+    expect(root.querySelector<HTMLTextAreaElement>('.mia-input')?.value).toBe('');
+  });
+
+  it('never opens the microphone when voice is disabled', async () => {
+    const { getUserMedia } = installMicrophone();
+    const { widget } = await mount(baseHandler());
+
+    const mic = voiceButton(shadow(widget));
+    expect(mic.classList.contains('mia-hidden')).toBe(true);
+    mic.click();
+    await Promise.resolve();
+    expect(getUserMedia).not.toHaveBeenCalled();
+    expect(FakeMediaRecorder.instances).toHaveLength(0);
+  });
+
+  it('auto-stops a forgotten recording after the 60s safety cap', async () => {
+    installMicrophone();
+    const { widget, calls } = await mount(
+      baseHandler({
+        session: () => ({
+          sessionToken: 'token-voice',
+          sessionId: 'sid-voice',
+          lang: 'en',
+          activeLead: null,
+          quickReplies: [],
+          voiceEnabled: true,
+        }),
+        bootstrap: () => ({ ok: true, voiceEnabled: true, visionEnabled: false }),
+      }),
+    );
+    const root = shadow(widget);
+    const mic = voiceButton(root);
+
+    vi.useFakeTimers();
+    try {
+      mic.click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mic.getAttribute('aria-pressed')).toBe('true');
+
+      vi.advanceTimersByTime(60_000);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(FakeMediaRecorder.instances[0]?.state).toBe('inactive');
+      expect(mic.getAttribute('aria-pressed')).toBe('false');
+      expect(calls.some((call) => call.url.endsWith('/api/widget/transcribe'))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('releases the microphone and discards audio when the widget is disconnected', async () => {
+    const { stopTrack } = installMicrophone();
+    const { widget, calls } = await mount(
+      baseHandler({
+        session: () => ({
+          sessionToken: 'token-voice',
+          sessionId: 'sid-voice',
+          lang: 'en',
+          activeLead: null,
+          quickReplies: [],
+          voiceEnabled: true,
+        }),
+        bootstrap: () => ({ ok: true, voiceEnabled: true, visionEnabled: false }),
+      }),
+    );
+    const mic = voiceButton(shadow(widget));
+
+    mic.click();
+    await vi.waitFor(() => {
+      expect(mic.getAttribute('aria-pressed')).toBe('true');
+    });
+    widget.remove();
+    await Promise.resolve();
+
+    expect(FakeMediaRecorder.instances[0]?.state).toBe('inactive');
+    expect(stopTrack).toHaveBeenCalled();
+    expect(calls.some((call) => call.url.endsWith('/api/widget/transcribe'))).toBe(false);
   });
 });

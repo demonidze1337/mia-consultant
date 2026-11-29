@@ -19,6 +19,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  DEFAULT_STT_CONFIG,
   HARDWARE_PRESETS,
   generateEphemeralSecret,
   getHardwarePreset,
@@ -29,6 +30,8 @@ import type {
   HardwarePresetId,
   LLMConfig,
   LLMProviderId,
+  SttConfig,
+  SttProviderId,
   ValidationLimitsConfig,
 } from '@mia/core';
 import type { IntegrationsConfig } from '@mia/integrations';
@@ -125,6 +128,7 @@ export const DEFAULT_INTEGRATIONS: IntegrationsConfig = {
 export function createDefaultRuntimeConfig(): MiaRuntimeConfig {
   return {
     llm: { ...DEFAULT_LLM_CONFIG },
+    stt: { ...DEFAULT_STT_CONFIG },
     persona: { ...DEFAULT_PERSONA, quickReplies: [...(DEFAULT_PERSONA.quickReplies ?? [])] },
     widget: { ...DEFAULT_WIDGET, quickReplies: [...DEFAULT_WIDGET.quickReplies] },
     buffer: { ...DEFAULT_BUFFER_LIMITS },
@@ -193,6 +197,16 @@ const PRESET_IDS: readonly HardwarePresetId[] = [
   'cloud_byok',
 ];
 
+const STT_PROVIDERS: readonly SttProviderId[] = ['whisper_local', 'openai_compat', 'custom'];
+
+/** `"auto"`, `"none"` and blanks all mean "let Whisper detect the language". */
+function normalizeLanguageHint(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === '' || normalized === 'auto' || normalized === 'none') return undefined;
+  return value.trim();
+}
+
 function configFromEnv(env: EnvLike): MiaRuntimeConfig {
   const config = createDefaultRuntimeConfig();
 
@@ -217,6 +231,25 @@ function configFromEnv(env: EnvLike): MiaRuntimeConfig {
   config.llm.temperature = envNumber(env, 'MIA_LLM_TEMPERATURE') ?? config.llm.temperature;
   config.llm.maxTokens = envInt(env, 'MIA_LLM_MAX_TOKENS') ?? config.llm.maxTokens;
   config.llm.requestTimeoutMs = envInt(env, 'MIA_LLM_TIMEOUT_MS') ?? config.llm.requestTimeoutMs;
+  const supportsVision = envBool(env, 'MIA_LLM_SUPPORTS_VISION');
+  if (supportsVision !== undefined) config.llm.supportsVision = supportsVision;
+
+  config.stt.enabled = envBool(env, 'MIA_STT_ENABLED') ?? config.stt.enabled;
+  const sttProvider = envString(env, 'MIA_STT_PROVIDER');
+  if (sttProvider && (STT_PROVIDERS as readonly string[]).includes(sttProvider)) {
+    config.stt.provider = sttProvider as SttProviderId;
+  }
+  config.stt.baseUrl = envString(env, 'MIA_STT_BASE_URL') ?? config.stt.baseUrl;
+  config.stt.apiKey = envString(env, 'MIA_STT_API_KEY') ?? config.stt.apiKey;
+  config.stt.model = envString(env, 'MIA_STT_MODEL') ?? config.stt.model;
+  const sttLanguage = normalizeLanguageHint(envString(env, 'MIA_STT_LANGUAGE'));
+  if (sttLanguage) config.stt.language = sttLanguage;
+  const sttTimeoutMs = envInt(env, 'MIA_STT_TIMEOUT_MS');
+  if (sttTimeoutMs !== undefined && sttTimeoutMs > 0) config.stt.timeoutMs = sttTimeoutMs;
+  const sttMaxAudioBytes = envInt(env, 'MIA_STT_MAX_AUDIO_BYTES');
+  if (sttMaxAudioBytes !== undefined && sttMaxAudioBytes > 0) {
+    config.stt.maxAudioBytes = sttMaxAudioBytes;
+  }
 
   config.persona.businessName = envString(env, 'MIA_BUSINESS_NAME') ?? config.persona.businessName;
   config.persona.businessDescription =
@@ -359,6 +392,7 @@ export function isMaskedSecret(value: unknown): boolean {
 
 const SECRET_PATHS: ReadonlyArray<readonly string[]> = [
   ['llm', 'apiKey'],
+  ['stt', 'apiKey'],
   ['integrations', 'amocrm', 'accessToken'],
   ['integrations', 'bitrix24', 'webhookUrl'],
   ['integrations', 'sheets', 'accessToken'],
@@ -485,8 +519,10 @@ export function sanitizeConfigForStudio(
   envFlags: StudioEnvFlags = { telegramBotConfigured: false, universalWebhookProtected: false },
 ): StudioSanitizedConfig {
   const integrations = config.integrations;
+  const stt = config.stt ?? DEFAULT_STT_CONFIG;
   return {
     llm: { ...config.llm, apiKey: secretStatus(config.llm.apiKey) },
+    stt: { ...stt, apiKey: secretStatus(stt.apiKey) },
     persona: { ...config.persona, quickReplies: [...(config.persona.quickReplies ?? [])] },
     widget: { ...config.widget, quickReplies: [...config.widget.quickReplies] },
     buffer: { ...config.buffer },

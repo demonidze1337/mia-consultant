@@ -22,6 +22,7 @@
 
 import type {
   ChannelId,
+  ChatAttachment,
   ChatMessageRecord,
   EngineStreamEvent,
   KnowledgeCitation,
@@ -44,6 +45,7 @@ import { isAbortError, LLMError } from './llm.js';
 import { buildSystemPrompt } from './prompts.js';
 import type { MiaStorage } from './storage.js';
 import { executeNativeTool, getOpenAIToolDefinitions, type ToolExecutionContext } from './tools.js';
+import { validateImageAttachments } from './validation.js';
 
 /* -------------------------------------------------------------------------------------------------
  * Public API
@@ -53,6 +55,8 @@ export interface EngineMessageInput {
   sessionId: string;
   channel: ChannelId;
   text: string;
+  /** Validated image attachments (already sanitized by the channel or re-validated here). */
+  attachments?: ChatAttachment[];
   langHint?: SupportedLanguage;
   signal?: AbortSignal;
 }
@@ -94,6 +98,9 @@ const DEFAULT_RECENT_MESSAGES = 24;
 const DEFAULT_KB_TOP_K = 4;
 const MAX_CITATIONS = 8;
 const AUTO_LANGUAGE_SENTINEL = '__mia_auto_detect__' as SupportedLanguage;
+/** Compact placeholder persisted instead of megabytes of base64. */
+export const IMAGE_ONLY_HISTORY_PLACEHOLDER = '[Image attached]';
+const IMAGE_USER_PLACEHOLDER = 'Please analyze the attached image(s).';
 
 /* -------------------------------------------------------------------------------------------------
  * Helpers
@@ -197,6 +204,24 @@ function describeError(error: unknown): string {
   return String(error);
 }
 
+/** Detects the classic "HTTP 400: this model does not accept image content" provider rejection. */
+function isVisionUnsupportedError(error: unknown): boolean {
+  if (!(error instanceof LLMError) || error.status !== 400) return false;
+  const haystack = `${error.message} ${error.details ?? ''}`.toLowerCase();
+  return /vision|image|multimodal|image_url|content[^.]{0,40}(type|part)|unsupported[^.]{0,20}content/u.test(haystack);
+}
+
+function visionFallbackNote(
+  count: number,
+  lang: SupportedLanguage,
+  rejectedByProvider: boolean,
+): string {
+  const cause = rejectedByProvider
+    ? 'the endpoint rejected the image input'
+    : 'the active model does not support image input';
+  return `[The user attached ${count} image(s), but ${cause}. Explain politely in the user's language (${lang}) that image analysis is currently unavailable for this model and ask them to describe the issue in text instead.]`;
+}
+
 /* -------------------------------------------------------------------------------------------------
  * MiaEngine
  * ------------------------------------------------------------------------------------------------ */
@@ -258,7 +283,13 @@ export class MiaEngine {
       throw new TypeError('processMessage requires a sessionId.');
     }
     const text = typeof input.text === 'string' ? input.text.trim() : '';
-    if (text === '') {
+    const attachmentCheck = validateImageAttachments(input.attachments);
+    if (!attachmentCheck.ok) {
+      yield { type: 'error', code: 'invalid_attachment', message: attachmentCheck.error, retryable: false };
+      return;
+    }
+    const attachments = attachmentCheck.items;
+    if (text === '' && attachments.length === 0) {
       yield { type: 'error', code: 'empty_message', message: 'Message text is empty.', retryable: false };
       return;
     }
@@ -297,10 +328,11 @@ export class MiaEngine {
 
     if (input.signal?.aborted) return;
 
+    // Persist only compact metadata, never base64 image payloads.
     this.storage.appendMessage({
       sessionId,
       role: 'user',
-      content: text,
+      content: text !== '' ? text : IMAGE_ONLY_HISTORY_PLACEHOLDER,
       createdAt: now,
     });
 
@@ -332,6 +364,57 @@ export class MiaEngine {
       ...history,
     ];
 
+    const userTurnText = text !== '' ? text : IMAGE_USER_PLACEHOLDER;
+    let supportsVision = true;
+    try {
+      supportsVision = this.llm.getConfig?.().supportsVision !== false;
+    } catch {
+      // A capability probe must never break a chat turn; assume the provider's default.
+      supportsVision = true;
+    }
+
+    let userTurnIndex = conversation.length - 1;
+    if (userTurnIndex < 1 || conversation[userTurnIndex]!.role !== 'user') {
+      conversation.push({ role: 'user', content: userTurnText });
+      userTurnIndex = conversation.length - 1;
+    }
+
+    if (attachments.length > 0 && supportsVision) {
+      conversation[userTurnIndex] = {
+        role: 'user',
+        content: userTurnText,
+        attachments: attachments.map((attachment) => ({ ...attachment })),
+      };
+    } else if (attachments.length > 0) {
+      // Explicitly text-only model: never send `image_url` parts, but ask the model to explain
+      // the limitation gracefully in the user's language.
+      conversation[userTurnIndex] = {
+        role: 'user',
+        content: `${userTurnText}\n\n${visionFallbackNote(attachments.length, lang, false)}`,
+      };
+    } else {
+      conversation[userTurnIndex] = { role: 'user', content: userTurnText };
+    }
+
+    /** Removes image parts after a provider 400 and retries the same round as text-only. */
+    const replaceAttachmentsWithVisionNote = (rejectedByProvider: boolean): boolean => {
+      for (let index = conversation.length - 1; index >= 0; index -= 1) {
+        const message = conversation[index]!;
+        if (message.role !== 'user') continue;
+        if (!message.attachments || message.attachments.length === 0) return false;
+        conversation[index] = {
+          role: 'user',
+          content: `${userTurnText}\n\n${visionFallbackNote(
+            message.attachments.length,
+            lang,
+            rejectedByProvider,
+          )}`,
+        };
+        return true;
+      }
+      return false;
+    };
+
     const pendingCards: WidgetCardPayload[] = [];
     const pendingCitations: KnowledgeCitation[] = [];
     const toolContext: ToolExecutionContext = {
@@ -348,6 +431,8 @@ export class MiaEngine {
       onCitations: (incoming) => pendingCitations.push(...incoming),
       signal: input.signal,
     };
+
+    let visionFallbackApplied = false;
 
     for (let round = 0; round <= this.maxToolRounds; round += 1) {
       if (input.signal?.aborted) return;
@@ -370,41 +455,64 @@ export class MiaEngine {
       let roundContent = '';
       let roundToolCalls: LLMToolCall[] = [];
 
-      try {
-        for await (const event of this.llm.streamChat(
-          {
-            messages: conversation,
-            ...(allowTools
-              ? { tools: this.toolDefinitions, toolChoice: 'auto' as const }
-              : { toolChoice: 'none' as const }),
-          },
-          input.signal,
-        )) {
-          if (input.signal?.aborted) return;
-          if (event.type === 'delta') {
-            roundContent += event.text;
-            yield { type: 'token', delta: event.text };
-          } else if (event.type === 'done') {
-            roundContent = event.content.length > 0 ? event.content : roundContent;
-            roundToolCalls = event.toolCalls;
+      for (let attempt = 0; ; attempt += 1) {
+        roundContent = '';
+        roundToolCalls = [];
+        let streamedAnyToken = false;
+
+        try {
+          for await (const event of this.llm.streamChat(
+            {
+              messages: conversation,
+              ...(allowTools
+                ? { tools: this.toolDefinitions, toolChoice: 'auto' as const }
+                : { toolChoice: 'none' as const }),
+            },
+            input.signal,
+          )) {
+            if (input.signal?.aborted) return;
+            if (event.type === 'delta') {
+              roundContent += event.text;
+              if (event.text.length > 0) streamedAnyToken = true;
+              yield { type: 'token', delta: event.text };
+            } else if (event.type === 'done') {
+              roundContent = event.content.length > 0 ? event.content : roundContent;
+              roundToolCalls = event.toolCalls;
+            }
           }
+          break;
+        } catch (error) {
+          if (input.signal?.aborted || isAbortError(error)) return;
+
+          // Some OpenAI-compatible providers only reveal "no vision support" via HTTP 400.
+          // Retry once as text-only (only when nothing was streamed yet) so the chat never crashes.
+          if (
+            attempt === 0 &&
+            !streamedAnyToken &&
+            !visionFallbackApplied &&
+            attachments.length > 0 &&
+            isVisionUnsupportedError(error) &&
+            replaceAttachmentsWithVisionNote(true)
+          ) {
+            visionFallbackApplied = true;
+            continue;
+          }
+
+          const llmError = error instanceof LLMError ? error : null;
+          const message = describeError(error);
+          await this.reportAdminError('llm_request_failed', `LLM request failed: ${message}`, {
+            sessionId,
+            code: llmError?.code ?? 'llm_error',
+            status: llmError?.status,
+          });
+          yield {
+            type: 'error',
+            code: llmError?.code ?? 'llm_error',
+            message,
+            retryable: llmError?.retryable ?? true,
+          };
+          return;
         }
-      } catch (error) {
-        if (input.signal?.aborted || isAbortError(error)) return;
-        const llmError = error instanceof LLMError ? error : null;
-        const message = describeError(error);
-        await this.reportAdminError('llm_request_failed', `LLM request failed: ${message}`, {
-          sessionId,
-          code: llmError?.code ?? 'llm_error',
-          status: llmError?.status,
-        });
-        yield {
-          type: 'error',
-          code: llmError?.code ?? 'llm_error',
-          message,
-          retryable: llmError?.retryable ?? true,
-        };
-        return;
       }
 
       if (input.signal?.aborted) return;

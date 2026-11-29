@@ -13,6 +13,13 @@ export interface MiaWidgetConfig {
   quickReplies: string[];
   timeSlots?: string[];
   open: boolean;
+  /**
+   * `true`/`false` force the image attach button on/off; `undefined` (default) follows the
+   * live `visionEnabled` flag reported by `/api/widget/bootstrap`.
+   */
+  vision?: boolean;
+  /** Same override semantics as `vision`, but for the microphone button. */
+  voice?: boolean;
 }
 
 export interface WidgetCitationItem {
@@ -33,6 +40,15 @@ export interface WidgetLeadSummary {
   comment: string | null;
 }
 
+/** Client-side image picked by the user; `dataUrl` is a validated base64 data URL. */
+export interface WidgetImageAttachment {
+  kind: 'image';
+  mimeType: string;
+  dataUrl: string;
+  name?: string;
+  sizeBytes?: number;
+}
+
 export interface WidgetMessageItem {
   id: string;
   role: 'user' | 'assistant';
@@ -40,4 +56,6 @@ export interface WidgetMessageItem {
   citations?: WidgetCitationItem[];
   streaming?: boolean;
   createdAt: string;
+  /** Local preview of an image the user sent with this message. */
+  image?: WidgetImageAttachment;
 }

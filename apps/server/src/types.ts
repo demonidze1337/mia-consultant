@@ -4,6 +4,7 @@ import type {
   HardwarePreset,
   LLMConfig,
   SinkConnectionTestResult,
+  SttConfig,
   ValidationLimitsConfig,
 } from '@mia/core';
 import type { IntegrationsConfig } from '@mia/integrations';
@@ -20,6 +21,8 @@ export interface WidgetAppearanceConfig {
 
 export interface MiaRuntimeConfig {
   llm: LLMConfig;
+  /** Speech-to-text (Whisper) settings shared by the widget and Telegram channels. */
+  stt: SttConfig;
   persona: BusinessPersonaConfig;
   widget: WidgetAppearanceConfig;
   buffer: BufferLimitsConfig;
@@ -38,6 +41,7 @@ export interface SecretStatus {
  */
 export interface StudioSanitizedConfig {
   llm: Omit<LLMConfig, 'apiKey'> & { apiKey: SecretStatus };
+  stt: Omit<SttConfig, 'apiKey'> & { apiKey: SecretStatus };
   persona: BusinessPersonaConfig;
   widget: WidgetAppearanceConfig;
   buffer: BufferLimitsConfig;

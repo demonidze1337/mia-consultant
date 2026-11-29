@@ -12,6 +12,7 @@ import type {
   SessionTokenService,
   SinkDispatchResult,
   SmartMessageBuffer,
+  SttClient,
   SupportedLanguage,
   SystemAlertEvent,
   ValidationLimitsConfig,
@@ -26,6 +27,10 @@ export interface WidgetApiOptions {
   knowledge: KnowledgeBase;
   validationLimits: ValidationLimitsConfig;
   rateLimiter?: IpRateLimiter;
+  /** Optional speech-to-text client powering `/api/widget/transcribe`. */
+  stt?: SttClient;
+  /** Reports live multimodal capabilities so the widget can show/hide mic and image buttons. */
+  getMultimodalCapabilities?: () => { voiceEnabled: boolean; visionEnabled: boolean };
   /**
    * Allowed CORS origins (`'*'` permits all origins for local dev;
    * otherwise exact origins or wildcard prefixes like `'https://*.example.com'`).
@@ -45,6 +50,9 @@ export interface WidgetSessionResponse {
   lang: SupportedLanguage;
   activeLead: LeadRecord | null;
   quickReplies: string[];
+  /** Live capability flags (also exposed by `GET /api/widget/bootstrap`). */
+  voiceEnabled?: boolean;
+  visionEnabled?: boolean;
 }
 
 export interface WidgetHistoryResponse {
@@ -99,5 +107,7 @@ export interface TelegramBotOptions {
   adminUserIds?: readonly (string | number)[];
   /** Optional custom grammY Bot constructor / API root for testing. */
   apiRoot?: string;
+  /** Optional speech-to-text client for Telegram voice and audio messages. */
+  stt?: SttClient;
   onError?: (error: unknown) => void;
 }

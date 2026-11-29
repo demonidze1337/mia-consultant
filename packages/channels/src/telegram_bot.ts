@@ -16,17 +16,60 @@
  */
 
 import { Bot, type Context } from 'grammy';
-import { normalizeLanguageTag, t } from '@mia/core';
-import type { LeadSinkEvent, SinkDispatchResult, SupportedLanguage } from '@mia/core';
+import { MAX_IMAGE_ATTACHMENT_BYTES, normalizeLanguageTag, t, validateImageAttachments } from '@mia/core';
+import type { ChatAttachment, LeadSinkEvent, SinkDispatchResult, SupportedLanguage } from '@mia/core';
 import type { TelegramBotOptions } from './types.js';
 
 const TELEGRAM_MAX_MESSAGE = 4_096;
+const TELEGRAM_FILE_TIMEOUT_MS = 30_000;
 
 export interface TelegramBotDependencies {
   /** Inject a pre-configured grammY Bot (tests use `api.config.use` transformers). */
   bot?: Bot;
   /** Owner notification hook for `/cancel` (not part of the core options contract). */
   onLeadEvent?: (event: LeadSinkEvent) => Promise<SinkDispatchResult[]>;
+  /** Injectable file downloader (tests avoid the real Telegram CDN). */
+  fetchFn?: typeof fetch;
+}
+
+function fileExtension(filePath: string): string {
+  const name = filePath.replace(/\\/gu, '/').split('/').pop() ?? '';
+  const dot = name.lastIndexOf('.');
+  return dot >= 0 ? name.slice(dot + 1).toLowerCase() : '';
+}
+
+function guessAudioMimeType(filePath: string): string {
+  switch (fileExtension(filePath)) {
+    case 'mp3':
+      return 'audio/mpeg';
+    case 'm4a':
+      return 'audio/m4a';
+    case 'wav':
+      return 'audio/wav';
+    case 'flac':
+      return 'audio/flac';
+    case 'webm':
+      return 'audio/webm';
+    case 'mp4':
+      return 'audio/mp4';
+    default:
+      // Telegram voice notes are OGG/Opus.
+      return 'audio/ogg';
+  }
+}
+
+function guessImageMimeType(filePath: string): ChatAttachment['mimeType'] {
+  switch (fileExtension(filePath)) {
+    case 'png':
+      return 'image/png';
+    case 'webp':
+      return 'image/webp';
+    case 'gif':
+      return 'image/gif';
+    default:
+      // Telegram photos are JPEG.
+      return 'image/jpeg';
+  }
 }
 
 function sessionIdFor(chatId: number | string): string {
@@ -95,10 +138,11 @@ export function createTelegramBot(
     throw new TypeError('createTelegramBot requires storage, engine and knowledge.');
   }
 
+  const token = options.token.trim();
   const bot =
     dependencies.bot ??
     (options as TelegramBotOptions & { bot?: Bot }).bot ??
-    new Bot(options.token, {
+    new Bot(token, {
       ...(options.apiRoot
         ? { client: { apiRoot: options.apiRoot.trim().replace(/\/+$/u, '') } }
         : {}),
@@ -114,6 +158,36 @@ export function createTelegramBot(
   const reportError = (error: unknown): void => {
     if (options.onError) options.onError(error);
     else console.error('[MiaTelegram]', error);
+  };
+
+  const fetchFn = dependencies.fetchFn ?? fetch;
+  const stt = options.stt;
+
+  /** Downloads a Bot API file, enforcing a hard byte cap before and after the transfer. */
+  const downloadTelegramFile = async (
+    fileId: string,
+    maxBytes: number,
+  ): Promise<{ bytes: Uint8Array; filePath: string }> => {
+    const file = await bot.api.getFile(fileId);
+    if (!file.file_path) throw new Error('Telegram did not return a file path.');
+    if (typeof file.file_size === 'number' && file.file_size > maxBytes) {
+      throw new Error('Telegram file exceeds the configured size limit.');
+    }
+    const url = `https://api.telegram.org/file/bot${token}/${file.file_path}`;
+    const response = await fetchFn(url, {
+      method: 'GET',
+      signal: AbortSignal.timeout(TELEGRAM_FILE_TIMEOUT_MS),
+    });
+    if (!response.ok) throw new Error(`Telegram file download failed with HTTP ${response.status}.`);
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength > maxBytes) throw new Error('Downloaded file exceeds the configured size limit.');
+    return { bytes: new Uint8Array(buffer), filePath: file.file_path };
+  };
+
+  const replyWithResult = async (ctx: Context, reply: string): Promise<void> => {
+    for (const chunk of splitMessage(reply)) {
+      await ctx.reply(chunk);
+    }
   };
 
   const ensureSession = (chatId: number, lang: SupportedLanguage) => {
@@ -228,6 +302,116 @@ export function createTelegramBot(
       for (const chunk of splitMessage(reply)) {
         await ctx.reply(chunk);
       }
+    } catch (error) {
+      reportError(error);
+      await ctx.reply(t(lang, 'system.error'));
+    }
+  });
+
+  const handleTranscribedAudio = async (
+    ctx: Context,
+    fileId: string,
+    mimeType: string | undefined,
+    fileSize: number | undefined,
+  ): Promise<void> => {
+    const chatId = ctx.chat?.id;
+    if (chatId === undefined) return;
+    const lang = languageOf(ctx);
+    const sessionId = sessionIdFor(chatId);
+    ensureSession(chatId, lang);
+
+    if (!stt || !stt.getConfig().enabled) {
+      await ctx.reply(t(lang, 'system.voice_disabled'));
+      return;
+    }
+    if (typeof fileSize === 'number' && fileSize > stt.getConfig().maxAudioBytes) {
+      await ctx.reply(t(lang, 'system.error'));
+      return;
+    }
+
+    await ctx.api.sendChatAction(chatId, 'typing').catch(reportError);
+
+    try {
+      const { bytes, filePath } = await downloadTelegramFile(fileId, stt.getConfig().maxAudioBytes);
+      const transcript = await stt.transcribe({
+        audio: bytes,
+        mimeType: mimeType && mimeType.trim() !== '' ? mimeType : guessAudioMimeType(filePath),
+        filename: filePath,
+      });
+      const text = transcript.text.trim();
+      if (text === '') {
+        await ctx.reply(t(lang, 'system.voice_empty'));
+        return;
+      }
+
+      const result = await options.engine.runToCompletion({
+        sessionId,
+        channel: 'telegram',
+        text,
+        langHint: normalizeLanguageTag(transcript.lang) ?? lang,
+      });
+      if (!result.completed) {
+        await ctx.reply(t(lang, 'system.error'));
+        return;
+      }
+      await replyWithResult(ctx, result.reply.trim() !== '' ? result.reply : t(lang, 'system.error'));
+    } catch (error) {
+      reportError(error);
+      await ctx.reply(t(lang, 'system.error'));
+    }
+  };
+
+  bot.on('message:voice', async (ctx) => {
+    await handleTranscribedAudio(ctx, ctx.message.voice.file_id, ctx.message.voice.mime_type, ctx.message.voice.file_size);
+  });
+
+  bot.on('message:audio', async (ctx) => {
+    await handleTranscribedAudio(ctx, ctx.message.audio.file_id, ctx.message.audio.mime_type, ctx.message.audio.file_size);
+  });
+
+  bot.on('message:photo', async (ctx) => {
+    const chatId = ctx.chat?.id;
+    if (chatId === undefined) return;
+    const lang = languageOf(ctx);
+    const sessionId = sessionIdFor(chatId);
+    ensureSession(chatId, lang);
+
+    // Prefer the largest rendition that still fits the 4 MB attachment budget.
+    const candidates = ctx.message.photo.filter(
+      (photo) => typeof photo.file_size !== 'number' || photo.file_size <= MAX_IMAGE_ATTACHMENT_BYTES,
+    );
+    const largest = candidates.sort((a, b) => b.width * b.height - a.width * a.height)[0];
+    if (!largest) {
+      await ctx.reply(t(lang, 'system.error'));
+      return;
+    }
+
+    await ctx.api.sendChatAction(chatId, 'typing').catch(reportError);
+
+    try {
+      const { bytes, filePath } = await downloadTelegramFile(largest.file_id, MAX_IMAGE_ATTACHMENT_BYTES);
+      const mimeType = guessImageMimeType(filePath);
+      const dataUrl = `data:${mimeType};base64,${Buffer.from(bytes).toString('base64')}`;
+      const fileName = filePath.replace(/\\/gu, '/').split('/').pop() ?? 'telegram-photo.jpg';
+      const validated = validateImageAttachments([
+        { kind: 'image', mimeType, dataUrl, name: fileName, sizeBytes: bytes.byteLength },
+      ]);
+      if (!validated.ok) throw new Error(validated.error);
+
+      const rawCaption = typeof ctx.message.caption === 'string' ? ctx.message.caption.trim() : '';
+      const caption = rawCaption.startsWith('/') ? '' : rawCaption;
+      const result = await options.engine.runToCompletion({
+        sessionId,
+        channel: 'telegram',
+        text: caption,
+        attachments: validated.items,
+        langHint: lang,
+      });
+      if (!result.completed) {
+        await ctx.reply(t(lang, 'system.error'));
+        return;
+      }
+      await replyWithResult(ctx, result.reply.trim() !== '' ? result.reply : t(lang, 'system.error'));
     } catch (error) {
       reportError(error);
       await ctx.reply(t(lang, 'system.error'));

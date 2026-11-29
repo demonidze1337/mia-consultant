@@ -70,6 +70,8 @@ export const TRANSLATION_KEYS = [
   'system.lead_active',
   'system.no_active_lead',
   'system.escalation_created',
+  'system.voice_disabled',
+  'system.voice_empty',
   'validation.name_required',
   'validation.name_too_short',
   'validation.name_invalid',
@@ -105,7 +107,11 @@ export const TRANSLATION_KEYS = [
 
 export type TranslationKey = (typeof TRANSLATION_KEYS)[number];
 
-export type TranslationDictionary = Record<TranslationKey, string>;
+/** Voice-channel strings live in a separate localized overlay so every base dictionary stays lean. */
+export type VoiceTranslationKey = 'system.voice_disabled' | 'system.voice_empty';
+
+export type TranslationDictionary = Record<Exclude<TranslationKey, VoiceTranslationKey>, string> &
+  Partial<Record<VoiceTranslationKey, string>>;
 
 const EN: TranslationDictionary = {
   'system.greeting': "Hello! I'm {name}. How can I help you today?",
@@ -781,6 +787,69 @@ export const TRANSLATIONS: Record<BuiltInLanguage, TranslationDictionary> = {
   ko: KO,
   ja: JA,
 };
+
+const VOICE_TRANSLATIONS: Record<BuiltInLanguage, Record<VoiceTranslationKey, string>> = {
+  en: {
+    'system.voice_disabled': 'Voice messages are not enabled on this server. Please send text instead.',
+    'system.voice_empty': "I couldn't understand the voice message. Please try again or send text.",
+  },
+  ru: {
+    'system.voice_disabled': 'Голосовые сообщения на этом сервере отключены. Пожалуйста, отправьте текст.',
+    'system.voice_empty': 'Не удалось распознать голосовое сообщение. Попробуйте ещё раз или отправьте текст.',
+  },
+  es: {
+    'system.voice_disabled': 'Los mensajes de voz no están habilitados en este servidor. Envía un texto, por favor.',
+    'system.voice_empty': 'No pude entender el mensaje de voz. Inténtalo de nuevo o envía un texto.',
+  },
+  de: {
+    'system.voice_disabled': 'Sprachnachrichten sind auf diesem Server nicht aktiviert. Bitte sende stattdessen Text.',
+    'system.voice_empty': 'Ich konnte die Sprachnachricht nicht verstehen. Bitte versuche es erneut oder sende Text.',
+  },
+  fr: {
+    'system.voice_disabled': 'Les messages vocaux ne sont pas activés sur ce serveur. Veuillez envoyer un texte.',
+    'system.voice_empty': "Je n'ai pas compris le message vocal. Réessayez ou envoyez un texte.",
+  },
+  pt: {
+    'system.voice_disabled': 'As mensagens de voz não estão ativadas neste servidor. Envie um texto, por favor.',
+    'system.voice_empty': 'Não consegui entender a mensagem de voz. Tente novamente ou envie um texto.',
+  },
+  uk: {
+    'system.voice_disabled': 'Голосові повідомлення на цьому сервері вимкнено. Будь ласка, надішліть текст.',
+    'system.voice_empty': 'Не вдалося розпізнати голосове повідомлення. Спробуйте ще раз або надішліть текст.',
+  },
+  pl: {
+    'system.voice_disabled': 'Wiadomości głosowe są wyłączone na tym serwerze. Wyślij tekst.',
+    'system.voice_empty': 'Nie udało się rozpoznać wiadomości głosowej. Spróbuj ponownie lub wyślij tekst.',
+  },
+  tr: {
+    'system.voice_disabled': 'Bu sunucuda sesli mesajlar etkin değil. Lütfen metin gönderin.',
+    'system.voice_empty': 'Sesli mesajı anlayamadım. Tekrar deneyin veya metin gönderin.',
+  },
+  it: {
+    'system.voice_disabled': 'I messaggi vocali non sono abilitati su questo server. Invia un testo, per favore.',
+    'system.voice_empty': 'Non ho capito il messaggio vocale. Riprova o invia un testo.',
+  },
+  ar: {
+    'system.voice_disabled': 'الرسائل الصوتية غير مفعّلة على هذا الخادم. يرجى إرسال نص.',
+    'system.voice_empty': 'لم أتمكن من فهم الرسالة الصوتية. حاول مرة أخرى أو أرسل نصًا.',
+  },
+  zh: {
+    'system.voice_disabled': '此服务器未启用语音消息。请发送文字。',
+    'system.voice_empty': '无法识别语音消息，请重试或发送文字。',
+  },
+  ko: {
+    'system.voice_disabled': '이 서버에서는 음성 메시지가 사용 설정되지 않았습니다. 텍스트를 보내 주세요.',
+    'system.voice_empty': '음성 메시지를 이해하지 못했습니다. 다시 시도하거나 텍스트를 보내 주세요.',
+  },
+  ja: {
+    'system.voice_disabled': 'このサーバーでは音声メッセージは無効です。テキストを送信してください。',
+    'system.voice_empty': '音声メッセージを認識できませんでした。もう一度試すか、テキストを送信してください。',
+  },
+};
+
+for (const lang of SUPPORTED_LANGUAGES) {
+  Object.assign(TRANSLATIONS[lang], VOICE_TRANSLATIONS[lang]);
+}
 
 /* -------------------------------------------------------------------------------------------------
  * Language tags

@@ -16,6 +16,7 @@
  */
 
 import type {
+  ChatAttachment,
   HardwarePreset,
   LLMConfig,
   LLMProviderId,
@@ -150,6 +151,8 @@ export interface LLMMessage {
   toolCalls?: LLMToolCall[];
   /** Set for `tool` messages; must match the assistant tool call id. */
   toolCallId?: string;
+  /** Optional image parts; serialized as OpenAI-compatible `image_url` content parts for users. */
+  attachments?: ChatAttachment[];
 }
 
 export interface LLMUsage {
@@ -194,6 +197,8 @@ export interface LLMConnectionTestResult {
 export interface LLMClient {
   streamChat(request: LLMStreamRequest, signal?: AbortSignal): AsyncIterable<LLMStreamEvent>;
   testConnection(signal?: AbortSignal): Promise<LLMConnectionTestResult>;
+  /** Optional runtime config snapshot; used by the engine to honour `supportsVision`. */
+  getConfig?(): LLMConfig;
 }
 
 /* -------------------------------------------------------------------------------------------------
@@ -266,6 +271,10 @@ export interface OpenAICompatibleClientOptions {
   maxTokens?: number;
   /** Per-request timeout in milliseconds (default: 60_000; 0 disables). */
   requestTimeoutMs?: number;
+  /** Whether the model accepts OpenAI-compatible `image_url` parts (default: true). */
+  supportsVision?: boolean;
+  provider?: LLMProviderId;
+  presetId?: HardwarePreset['id'];
   headers?: Record<string, string>;
   fetchFn?: typeof fetch;
 }
@@ -374,8 +383,8 @@ function truncate(value: string, max = 2_000): string {
  * Reasoning-token filtering
  * ------------------------------------------------------------------------------------------------ */
 
-const THINK_OPEN_TAG = '<think';
-const THINK_CLOSE_TAG = '</think';
+const THINK_OPEN_TAGS = ['<think', '<｜dsml｜', '<|dsml|'] as const;
+const THINK_CLOSE_TAGS = ['</think', '</｜dsml｜', '</|dsml|'] as const;
 /** Upper bound for whitespace/attribute text between `think` and its closing `>`. */
 const MAX_TAG_LENGTH = 512;
 
@@ -480,17 +489,18 @@ export class ThinkTagFilter {
     return output;
   }
 
-  /** Parses a think tag at the start of the buffer, `'wait'` for an incomplete prefix, or null. */
+  /** Parses a think or leaked DSML tag at the start of the buffer, `'wait'` for an incomplete prefix, or null. */
   private matchTag(final: boolean): ParsedThinkTag | 'wait' | null {
     const lower = this.buffer.toLowerCase();
+    const candidates: Array<readonly ['open' | 'close', string]> = [
+      ...THINK_OPEN_TAGS.map((tag) => ['open', tag] as const),
+      ...THINK_CLOSE_TAGS.map((tag) => ['close', tag] as const),
+    ];
 
-    for (const [kind, tag] of [
-      ['open', THINK_OPEN_TAG],
-      ['close', THINK_CLOSE_TAG],
-    ] as const) {
+    for (const [kind, tag] of candidates) {
       if (!lower.startsWith(tag)) {
         if (tag.startsWith(lower)) {
-          // The buffer is a strict prefix of a potential tag (`<thi`, `</thi`, …).
+          // The buffer is a strict prefix of a potential tag (`<thi`, `</thi`, `<｜ds`, …).
           return final ? null : 'wait';
         }
         continue;
@@ -501,7 +511,8 @@ export class ThinkTagFilter {
 
       const next = this.buffer[cursor]!;
       if (next === '>') return { kind, length: cursor + 1 };
-      if (next !== ' ' && next !== '\t' && next !== '\n' && next !== '\r') return null;
+      const isDsml = tag.includes('dsml');
+      if (!isDsml && next !== ' ' && next !== '\t' && next !== '\n' && next !== '\r') return null;
 
       const close = this.buffer.indexOf('>', cursor);
       if (close < 0) {
@@ -524,6 +535,9 @@ export class OpenAICompatibleLLMClient implements LLMClient {
   private readonly temperature: number;
   private readonly maxTokens: number;
   private readonly requestTimeoutMs: number;
+  private readonly supportsVision: boolean;
+  private readonly provider: LLMProviderId;
+  private readonly presetId: HardwarePreset['id'];
   private readonly headers: Record<string, string>;
   private readonly fetchFn: typeof fetch;
 
@@ -537,6 +551,9 @@ export class OpenAICompatibleLLMClient implements LLMClient {
     this.temperature = options.temperature ?? 0.4;
     this.maxTokens = options.maxTokens ?? 1_024;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 60_000;
+    this.supportsVision = options.supportsVision !== false;
+    this.provider = options.provider ?? 'custom';
+    this.presetId = options.presetId ?? 'cloud_byok';
     this.headers = { ...options.headers };
     this.fetchFn = options.fetchFn ?? globalThis.fetch;
 
@@ -546,6 +563,20 @@ export class OpenAICompatibleLLMClient implements LLMClient {
     if (!Number.isFinite(this.requestTimeoutMs) || this.requestTimeoutMs < 0) {
       throw new LLMError('LLM requestTimeoutMs must be a non-negative number', { code: 'invalid_config' });
     }
+  }
+
+  /** Runtime config snapshot (never includes the API key). */
+  getConfig(): LLMConfig {
+    return {
+      provider: this.provider,
+      presetId: this.presetId,
+      baseUrl: this.baseUrl,
+      model: this.model,
+      temperature: this.temperature,
+      maxTokens: this.maxTokens,
+      requestTimeoutMs: this.requestTimeoutMs,
+      supportsVision: this.supportsVision,
+    };
   }
 
   async *streamChat(request: LLMStreamRequest, signal?: AbortSignal): AsyncGenerator<LLMStreamEvent> {
@@ -560,7 +591,7 @@ export class OpenAICompatibleLLMClient implements LLMClient {
     const url = `${this.baseUrl}/chat/completions`;
     const body: Record<string, unknown> = {
       model: request.model?.trim() || this.model,
-      messages: request.messages.map((message) => this.toWireMessage(message)),
+      messages: request.messages.map((message) => this.toOpenAIMessage(message)),
       temperature: request.temperature ?? this.temperature,
       max_tokens: request.maxTokens ?? this.maxTokens,
       stream: true,
@@ -856,7 +887,12 @@ export class OpenAICompatibleLLMClient implements LLMClient {
     }
   }
 
-  private toWireMessage(message: LLMMessage): Record<string, unknown> {
+  /**
+   * Serializes one engine message for the Chat Completions API.
+   * User messages with attachments become OpenAI-compatible content parts; every other message
+   * keeps the legacy plain-string `content` shape (100% backward compatible).
+   */
+  toOpenAIMessage(message: LLMMessage): Record<string, unknown> {
     if (message.role === 'tool') {
       return {
         role: 'tool',
@@ -873,6 +909,18 @@ export class OpenAICompatibleLLMClient implements LLMClient {
           type: 'function',
           function: { name: call.name, arguments: call.argumentsJson },
         })),
+      };
+    }
+    if (message.role === 'user' && message.attachments && message.attachments.length > 0) {
+      return {
+        role: 'user',
+        content: [
+          { type: 'text', text: message.content || 'Please analyze the attached image(s).' },
+          ...message.attachments.map((attachment) => ({
+            type: 'image_url',
+            image_url: { url: attachment.dataUrl },
+          })),
+        ],
       };
     }
     return { role: message.role, content: message.content };
@@ -894,6 +942,9 @@ export function createLLMClient(config: LLMConfig, fetchFn?: typeof fetch): Open
     temperature: config.temperature,
     maxTokens: config.maxTokens,
     requestTimeoutMs: config.requestTimeoutMs,
+    ...(config.supportsVision !== undefined ? { supportsVision: config.supportsVision } : {}),
+    provider: config.provider,
+    presetId: config.presetId,
     fetchFn,
   });
 }

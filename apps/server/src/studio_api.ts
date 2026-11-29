@@ -28,7 +28,7 @@ import type { Dirent } from 'node:fs';
 import path from 'node:path';
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
-import { MiaEngine, MiaStorage, createLLMClient } from '@mia/core';
+import { MiaEngine, MiaStorage, SttClient, createLLMClient } from '@mia/core';
 import type {
   BusinessPersonaConfig,
   KnowledgeBase,
@@ -37,6 +37,7 @@ import type {
   LLMConfig,
   LLMConnectionTestResult,
   SinkDispatchResult,
+  SttConnectionTestResult,
   SupportedLanguage,
   ValidationLimitsConfig,
 } from '@mia/core';
@@ -132,6 +133,50 @@ const LlmSchema = z.object({
   temperature: z.number().min(0).max(2).optional(),
   maxTokens: z.number().int().min(1).max(200_000).optional(),
   requestTimeoutMs: z.number().int().min(1_000).max(600_000).optional(),
+  supportsVision: z.boolean().optional(),
+});
+
+const SttLanguageSchema = z
+  .string()
+  .max(35)
+  .refine(
+    (value) => {
+      const normalized = value.trim();
+      return (
+        normalized === '' ||
+        normalized.toLowerCase() === 'auto' ||
+        /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})?$/u.test(normalized)
+      );
+    },
+    'Language must be a tag such as "ru" or "en", or empty for auto-detection',
+  )
+  .transform((value) => {
+    const normalized = value.trim();
+    return normalized.toLowerCase() === 'auto' ? '' : normalized;
+  });
+
+const SttSchema = z.object({
+  enabled: z.boolean().optional(),
+  provider: z.enum(['whisper_local', 'openai_compat', 'custom']).optional(),
+  baseUrl: z
+    .string()
+    .trim()
+    .min(1)
+    .max(500)
+    .refine((value) => {
+      try {
+        const url = new URL(value);
+        return url.protocol === 'http:' || url.protocol === 'https:';
+      } catch {
+        return false;
+      }
+    }, 'Base URL must be a valid http(s) URL')
+    .optional(),
+  apiKey: SecretInputSchema.optional(),
+  model: z.string().trim().min(1).max(200).optional(),
+  language: SttLanguageSchema.optional(),
+  timeoutMs: z.number().int().min(1_000).max(600_000).optional(),
+  maxAudioBytes: z.number().int().min(1_024).max(52_428_800).optional(),
 });
 
 const PersonaSchema = z.object({
@@ -240,6 +285,7 @@ const IntegrationsPatchSchema = z.object({
 
 const ConfigPatchSchema = z.object({
   llm: LlmSchema.optional(),
+  stt: SttSchema.optional(),
   persona: PersonaSchema.optional(),
   widget: WidgetSchema.optional(),
   buffer: BufferSchema.optional(),
@@ -258,6 +304,7 @@ const KnowledgeSearchSchema = z.object({
 });
 
 const TestLlmSchema = z.object({ llm: LlmSchema.optional() });
+const TestSttSchema = z.object({ stt: SttSchema.optional() });
 const TestIntegrationSchema = z.object({ sinkId: z.string().max(100).optional() });
 
 export interface StudioRouterOptions {
@@ -495,6 +542,11 @@ function toExportableConfig(sanitized: StudioSanitizedConfig): ExportedConfigBun
       baseUrl: stripUrlCredentials(sanitized.llm.baseUrl),
       apiKey: redactSecretStatus(sanitized.llm.apiKey),
     },
+    stt: {
+      ...sanitized.stt,
+      baseUrl: stripUrlCredentials(sanitized.stt.baseUrl),
+      apiKey: redactSecretStatus(sanitized.stt.apiKey),
+    },
     persona: sanitized.persona,
     widget: sanitized.widget,
     buffer: sanitized.buffer,
@@ -643,7 +695,7 @@ export function createStudioRouter(options: StudioRouterOptions): Hono {
     return c.json(sanitizeConfigForStudio(config, options.envFlags));
   });
 
-  router.put('/config', async (c) => {
+  const updateConfig = async (c: Context): Promise<Response> => {
     let body: unknown;
     try {
       body = await c.req.json();
@@ -679,7 +731,11 @@ export function createStudioRouter(options: StudioRouterOptions): Hono {
       );
     }
     return c.json(sanitizeConfigForStudio(merged, options.envFlags));
-  });
+  };
+
+  // `PUT` is the historical Studio contract; `PATCH` is accepted as a semantic alias.
+  router.put('/config', updateConfig);
+  router.patch('/config', updateConfig);
 
   /*
    * Sanitized export/import. The export intentionally redacts secret previews too, so a bundle can be
@@ -983,6 +1039,42 @@ export function createStudioRouter(options: StudioRouterOptions): Hono {
         return client.testConnection();
       });
     const result = await tester(merged.llm);
+    return c.json(result);
+  });
+
+  router.post('/test-stt', async (c) => {
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      body = {};
+    }
+    const parsed = TestSttSchema.safeParse(body ?? {});
+    if (!parsed.success) {
+      return c.json({ error: 'invalid_config', message: 'Invalid STT test payload.' }, 400);
+    }
+
+    const merged = mergeConfigUpdate(
+      options.getConfig(),
+      {
+        ...(parsed.data.stt ? { stt: parsed.data.stt } : {}),
+      } as DeepPartial<MiaRuntimeConfig>,
+    );
+
+    let client: SttClient;
+    try {
+      client = new SttClient(merged.stt);
+    } catch (error) {
+      const result: SttConnectionTestResult = {
+        ok: false,
+        message: error instanceof Error ? error.message : 'Invalid STT configuration.',
+        latencyMs: 0,
+      };
+      return c.json(result);
+    }
+
+    // `testConnection()` never throws: it reports timeouts/auth failures as `{ ok: false }`.
+    const result = await client.testConnection();
     return c.json(result);
   });
 

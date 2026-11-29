@@ -16,7 +16,7 @@
  *    `canEscalate`) so tool-calling can answer the model with `{ ok: false, reason }`.
  */
 
-import type { LeadInput, LeadRecord, ValidationLimitsConfig } from './contracts.js';
+import type { ChatAttachment, ImageMimeType, LeadInput, LeadRecord, ValidationLimitsConfig } from './contracts.js';
 
 export type LeadField = 'name' | 'phone' | 'requestSummary' | 'preferredTime' | 'comment';
 
@@ -465,6 +465,177 @@ export function canEscalate(dailyCount: number, limits: ValidationLimitsConfig):
     };
   }
   return { allowed: true, reason: null, used: dailyCount, limit: limits.maxDailyEscalations };
+}
+
+/* -------------------------------------------------------------------------------------------------
+ * Image attachments (multimodal)
+ * ------------------------------------------------------------------------------------------------ */
+
+/** Maximum decoded image size accepted from a single message (4 MB). */
+export const MAX_IMAGE_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+/** Maximum number of images accepted per message. */
+export const MAX_ATTACHMENTS_PER_MESSAGE = 3;
+
+const ALLOWED_IMAGE_MIME_TYPES: readonly ImageMimeType[] = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+const IMAGE_DATA_URL_RE = /^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/u;
+const MAX_ATTACHMENT_NAME_CHARS = 120;
+
+export type ImageAttachmentsValidation =
+  | { ok: true; items: ChatAttachment[] }
+  | { ok: false; error: string };
+
+function isAllowedImageMimeType(value: string): value is ImageMimeType {
+  return (ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(value);
+}
+
+/** Strict base64 decoder: rejects misplaced padding and canonicalises to bytes. */
+function decodeBase64Payload(payload: string): Uint8Array | null {
+  if (payload.length % 4 === 1) return null;
+  const firstPadding = payload.indexOf('=');
+  if (firstPadding !== -1) {
+    if (firstPadding < payload.length - 2) return null;
+    if (!/^={1,2}$/u.test(payload.slice(firstPadding))) return null;
+  }
+  const bytes = Buffer.from(payload, 'base64');
+  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+/** Verifies image magic bytes so a text/SVG payload cannot masquerade as `image/png`. */
+function hasMatchingImageMagic(mime: ImageMimeType, bytes: Uint8Array): boolean {
+  const startsWithAscii = (offset: number, value: string): boolean => {
+    if (bytes.length < offset + value.length) return false;
+    for (let index = 0; index < value.length; index += 1) {
+      if (bytes[offset + index] !== value.charCodeAt(index)) return false;
+    }
+    return true;
+  };
+
+  switch (mime) {
+    case 'image/png':
+      return (
+        bytes.length >= 8 &&
+        bytes[0] === 0x89 &&
+        bytes[1] === 0x50 &&
+        bytes[2] === 0x4e &&
+        bytes[3] === 0x47 &&
+        bytes[4] === 0x0d &&
+        bytes[5] === 0x0a &&
+        bytes[6] === 0x1a &&
+        bytes[7] === 0x0a
+      );
+    case 'image/jpeg':
+      return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    case 'image/gif':
+      return startsWithAscii(0, 'GIF87a') || startsWithAscii(0, 'GIF89a');
+    case 'image/webp':
+      return startsWithAscii(0, 'RIFF') && startsWithAscii(8, 'WEBP');
+  }
+}
+
+function normalizeAttachmentName(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .slice(0, MAX_ATTACHMENT_NAME_CHARS);
+  return cleaned === '' ? undefined : cleaned;
+}
+
+/**
+ * Validates user-supplied image attachments for `/api/widget/chat`, Telegram photos and any
+ * channel that forwards `ChatAttachment`s to the engine.
+ *
+ * Only base64 data URLs with a raster image MIME type are allowed: `image/svg+xml` (XSS),
+ * `http(s)://` URLs (SSRF/privacy), `javascript:` URLs and oversized/invalid payloads are rejected.
+ * `sizeBytes` is recomputed server-side to prevent client spoofing.
+ */
+export function validateImageAttachments(attachments: unknown): ImageAttachmentsValidation {
+  if (attachments === undefined || attachments === null) return { ok: true, items: [] };
+  if (!Array.isArray(attachments)) {
+    return { ok: false, error: 'Attachments must be an array.' };
+  }
+  if (attachments.length === 0) return { ok: true, items: [] };
+  if (attachments.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+    return {
+      ok: false,
+      error: `Too many attachments (${attachments.length}). Maximum: ${MAX_ATTACHMENTS_PER_MESSAGE} images per message.`,
+    };
+  }
+
+  const items: ChatAttachment[] = [];
+
+  for (const [index, raw] of attachments.entries()) {
+    const position = index + 1;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ok: false, error: `Attachment ${position} must be an object.` };
+    }
+    const record = raw as Record<string, unknown>;
+    if (record.kind !== 'image') {
+      return { ok: false, error: `Attachment ${position} must have kind "image".` };
+    }
+
+    const mimeType = typeof record.mimeType === 'string' ? record.mimeType.trim().toLowerCase() : '';
+    if (!isAllowedImageMimeType(mimeType)) {
+      return {
+        ok: false,
+        error: `Attachment ${position} has an unsupported image type${mimeType ? ` "${mimeType}"` : ''}. Allowed: JPEG, PNG, WebP, GIF.`,
+      };
+    }
+
+    const dataUrl = typeof record.dataUrl === 'string' ? record.dataUrl.trim() : '';
+    const match = IMAGE_DATA_URL_RE.exec(dataUrl);
+    if (!match) {
+      return {
+        ok: false,
+        error: `Attachment ${position} must be a base64 data URL (data:image/jpeg|png|webp|gif;base64,...). External URLs are not allowed.`,
+      };
+    }
+    const headerMime = match[1]!;
+    if (headerMime !== mimeType) {
+      return {
+        ok: false,
+        error: `Attachment ${position} MIME type "${mimeType}" does not match its data URL header "${headerMime}".`,
+      };
+    }
+
+    const payload = match[2]!;
+    // Quick pre-check to avoid decoding enormously oversized payloads (~4/3 base64 overhead).
+    if (payload.length > Math.ceil((MAX_IMAGE_ATTACHMENT_BYTES / 3) * 4) + 4) {
+      return {
+        ok: false,
+        error: `Attachment ${position} exceeds the ${MAX_IMAGE_ATTACHMENT_BYTES / (1024 * 1024)} MB limit.`,
+      };
+    }
+
+    const bytes = decodeBase64Payload(payload);
+    if (!bytes || bytes.byteLength === 0) {
+      return { ok: false, error: `Attachment ${position} contains invalid base64 image data.` };
+    }
+    if (bytes.byteLength > MAX_IMAGE_ATTACHMENT_BYTES) {
+      return {
+        ok: false,
+        error: `Attachment ${position} exceeds the ${MAX_IMAGE_ATTACHMENT_BYTES / (1024 * 1024)} MB limit.`,
+      };
+    }
+    if (!hasMatchingImageMagic(mimeType, bytes)) {
+      return {
+        ok: false,
+        error: `Attachment ${position} content does not match a valid ${mimeType} image.`,
+      };
+    }
+
+    const name = normalizeAttachmentName(record.name);
+    items.push({
+      kind: 'image',
+      mimeType,
+      dataUrl: `data:${mimeType};base64,${payload}`,
+      ...(name ? { name } : {}),
+      sizeBytes: bytes.byteLength,
+    });
+  }
+
+  return { ok: true, items };
 }
 
 /** Maps a validation issue code to the i18n key used by `t()`. */

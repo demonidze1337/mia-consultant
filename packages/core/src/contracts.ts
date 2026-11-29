@@ -146,6 +146,46 @@ export interface LLMConfig {
   temperature: number;
   maxTokens: number;
   requestTimeoutMs: number;
+  /** Whether the active model accepts OpenAI-compatible `image_url` vision parts. */
+  supportsVision?: boolean;
+}
+
+export type ImageMimeType = 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif';
+
+export interface ChatAttachment {
+  kind: 'image';
+  mimeType: ImageMimeType;
+  /** Strictly validated base64 data URL (`data:image/(jpeg|png|webp|gif);base64,...`). */
+  dataUrl: string;
+  name?: string;
+  sizeBytes?: number;
+}
+
+export type SttProviderId = 'whisper_local' | 'openai_compat' | 'custom';
+
+export interface SttConfig {
+  enabled: boolean;
+  provider: SttProviderId;
+  /**
+   * OpenAI-compatible transcription endpoint or local whisper.cpp / faster-whisper-server / speaches base URL.
+   * Examples:
+   * - Local whisper.cpp server: `http://127.0.0.1:8080/inference` or `http://127.0.0.1:8000/v1`
+   * - faster-whisper-server / speaches: `http://127.0.0.1:8000/v1`
+   * - OpenAI / Groq / cloud Whisper: `https://api.openai.com/v1`
+   */
+  baseUrl: string;
+  apiKey?: string;
+  model: string;
+  language?: string;
+  timeoutMs: number;
+  maxAudioBytes: number;
+}
+
+export interface SttTranscriptionResult {
+  text: string;
+  lang?: string;
+  durationMs?: number;
+  provider: SttProviderId;
 }
 
 export interface HardwarePreset {
@@ -302,6 +342,7 @@ export interface InboundChatRequest {
   channel: ChannelId;
   externalUserId?: string;
   text: string;
+  attachments?: ChatAttachment[];
   langHint?: SupportedLanguage;
   typing?: boolean;
   /** Used strictly for rate-limiting, NEVER for session identity or sharing. */

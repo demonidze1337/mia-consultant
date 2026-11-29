@@ -9,6 +9,7 @@ export * from './contracts.js';
 export * from './security.js';
 export * from './storage.js';
 export * from './validation.js';
+export * from './stt.js';
 export * from './i18n.js';
 export * from './knowledge.js';
 export * from './buffer.js';

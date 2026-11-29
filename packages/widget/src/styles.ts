@@ -295,7 +295,41 @@ button { cursor: pointer; }
 @keyframes mia-bounce { 0%, 80%, 100% { transform: translateY(0); opacity: .45; } 40% { transform: translateY(-4px); opacity: 1; } }
 
 /* Composer */
-.mia-composer { display: flex; align-items: flex-end; gap: 8px; padding: 10px 12px 12px; border-top: 1px solid var(--mia-border); }
+.mia-composer-wrap { border-top: 1px solid var(--mia-border); }
+.mia-composer { display: flex; align-items: flex-end; gap: 8px; padding: 10px 12px 12px; }
+.mia-tool {
+  width: 34px;
+  height: 42px;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--mia-muted);
+  font-size: 17px;
+  line-height: 1;
+}
+.mia-tool:hover { color: var(--mia-accent); background: color-mix(in srgb, var(--mia-accent) 10%, transparent); }
+.mia-tool[aria-pressed="true"] { color: var(--mia-danger); animation: mia-pulse 1.2s infinite ease-in-out; }
+.mia-file { display: none; }
+.mia-attachments { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 12px 0; }
+.mia-attachment {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 6px;
+  border: 1px solid var(--mia-border);
+  border-radius: 11px;
+  background: var(--mia-bg);
+}
+.mia-attachment img { width: 34px; height: 34px; border-radius: 8px; object-fit: cover; }
+.mia-attachment button { border: 0; background: transparent; color: var(--mia-muted); font-size: 15px; padding: 0 2px; }
+.mia-attachment-name { max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--mia-muted); }
+.mia-attachment button:hover { color: var(--mia-danger); }
+.mia-bubble-image { display: block; max-width: 200px; max-height: 200px; margin-bottom: 6px; border-radius: 10px; }
+@keyframes mia-pulse { 50% { opacity: .4; } }
 .mia-input {
   flex: 1;
   min-height: 42px;

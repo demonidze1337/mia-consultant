@@ -15,6 +15,7 @@
     "start": "npm run start --workspace=apps/server",
     "build": "npm run build --workspaces --if-present",
     "test": "vitest run",
+    "test:live": "node -e \"import('node:child_process').then(m=>process.exit(m.spawnSync(process.execPath,['node_modules/vitest/vitest.mjs','run','apps/server/tests/live-evals.test.ts'],{stdio:'inherit',env:{...process.env,MIA_RUN_LIVE_EVALS:'1'}}).status??1))\"",
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.typecheck.json && tsc -p packages/widget/tsconfig.json --noEmit && tsc -p apps/studio/tsconfig.json --noEmit"
   },

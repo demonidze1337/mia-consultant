@@ -6,6 +6,7 @@ import {
   Download,
   FileText,
   HardDrive,
+  Mic,
   RefreshCw,
   Save,
   Sparkles,
@@ -18,6 +19,8 @@ import type {
   LlmPatch,
   OllamaDiscoveryResponse,
   ProviderId,
+  SttPatch,
+  SttProviderId,
   StudioConfig,
   PresetId,
 } from '../api-types.js';
@@ -34,6 +37,7 @@ import {
   StatusPill,
   SuccessNote,
   TextInput,
+  Toggle,
   cn,
 } from './ui.js';
 
@@ -83,6 +87,40 @@ function draftFrom(config: StudioConfig): LlmDraft {
   };
 }
 
+const STT_PROVIDERS: Array<{ id: SttProviderId; label: string; baseUrl: string }> = [
+  {
+    id: 'whisper_local',
+    label: 'Local Whisper (faster-whisper / whisper.cpp)',
+    baseUrl: 'http://127.0.0.1:8000/v1',
+  },
+  {
+    id: 'openai_compat',
+    label: 'OpenAI-compatible (OpenAI / Groq)',
+    baseUrl: 'https://api.openai.com/v1',
+  },
+  { id: 'custom', label: 'Custom Base URL', baseUrl: '' },
+];
+
+interface SttDraft {
+  enabled: boolean;
+  provider: SttProviderId;
+  baseUrl: string;
+  model: string;
+  language: string;
+  apiKey: string;
+}
+
+function sttDraftFrom(config: StudioConfig): SttDraft {
+  return {
+    enabled: config.stt.enabled,
+    provider: config.stt.provider,
+    baseUrl: config.stt.baseUrl,
+    model: config.stt.model,
+    language: config.stt.language ?? '',
+    apiKey: '',
+  };
+}
+
 function formatBytes(value: number | undefined): string {
   if (value === undefined || !Number.isFinite(value) || value <= 0) return '';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
@@ -124,9 +162,15 @@ export function ModelsPanel({
   onSaved: (config: StudioConfig) => void;
 }) {
   const [draft, setDraft] = useState<LlmDraft>(() => draftFrom(config));
+  const [sttDraft, setSttDraft] = useState<SttDraft>(() => sttDraftFrom(config));
+  const [visionEnabled, setVisionEnabled] = useState(() => config.llm.supportsVision !== false);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; message: string; latencyMs: number } | null>(null);
+  const [sttTesting, setSttTesting] = useState(false);
+  const [sttResult, setSttResult] = useState<{ ok: boolean; message: string; latencyMs: number } | null>(
+    null,
+  );
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
   const [ollamaBase, setOllamaBase] = useState(config.llm.baseUrl);
@@ -140,6 +184,8 @@ export function ModelsPanel({
 
   useEffect(() => {
     setDraft((current) => ({ ...draftFrom(config), apiKey: current.apiKey }));
+    setSttDraft((current) => ({ ...sttDraftFrom(config), apiKey: current.apiKey }));
+    setVisionEnabled(config.llm.supportsVision !== false);
     setOllamaBase(config.llm.baseUrl);
   }, [config]);
 
@@ -147,6 +193,21 @@ export function ModelsPanel({
     setDraft((current) => ({ ...current, ...value }));
     setResult(null);
     setSaved(null);
+  };
+
+  const patchStt = (value: Partial<SttDraft>): void => {
+    setSttDraft((current) => ({ ...current, ...value }));
+    setSttResult(null);
+    setSaved(null);
+  };
+
+  const applySttProvider = (provider: SttProviderId): void => {
+    const preset = STT_PROVIDERS.find((item) => item.id === provider);
+    if (preset && preset.baseUrl !== '') {
+      patchStt({ provider, baseUrl: preset.baseUrl });
+      return;
+    }
+    patchStt({ provider });
   };
 
   const applyPreset = (preset: StudioConfig['presets'][number]): void => {
@@ -174,22 +235,56 @@ export function ModelsPanel({
     temperature: draft.temperature,
     maxTokens: draft.maxTokens,
     requestTimeoutMs: draft.requestTimeoutMs,
+    supportsVision: visionEnabled,
     ...(draft.apiKey.trim() !== '' ? { apiKey: draft.apiKey.trim() } : {}),
   });
 
+  const sttPayload = (): SttPatch => ({
+    enabled: sttDraft.enabled,
+    provider: sttDraft.provider,
+    // Empty fields are omitted: a disabled section must never wipe the saved endpoint.
+    ...(sttDraft.baseUrl.trim() !== '' ? { baseUrl: sttDraft.baseUrl.trim() } : {}),
+    ...(sttDraft.model.trim() !== '' ? { model: sttDraft.model.trim() } : {}),
+    language: sttDraft.language.trim(),
+    ...(sttDraft.apiKey.trim() !== '' ? { apiKey: sttDraft.apiKey.trim() } : {}),
+  });
+
   const save = async (): Promise<void> => {
+    if (sttDraft.enabled && (sttDraft.baseUrl.trim() === '' || sttDraft.model.trim() === '')) {
+      setError('Voice input needs a Base URL and a model (for example whisper-1).');
+      return;
+    }
     setSaving(true);
     setError(null);
     setSaved(null);
     try {
-      const updated = await api.updateConfig({ llm: payload() });
+      const updated = await api.updateConfig({ llm: payload(), stt: sttPayload() });
       onSaved(updated);
       setDraft((current) => ({ ...current, apiKey: '' }));
-      setSaved('LLM configuration saved and applied live.');
+      setSttDraft((current) => ({ ...current, apiKey: '' }));
+      setSaved('Model, vision and voice settings saved and applied live.');
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Could not save the LLM configuration.');
+      setError(caught instanceof Error ? caught.message : 'Could not save the model configuration.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const testStt = async (): Promise<void> => {
+    if (sttDraft.baseUrl.trim() === '') {
+      setError('Enter the STT Base URL first (for example http://127.0.0.1:8000/v1).');
+      return;
+    }
+    setSttTesting(true);
+    setError(null);
+    setSttResult(null);
+    try {
+      const response = await api.testSttConnection(sttPayload());
+      setSttResult({ ok: response.ok, message: response.message, latencyMs: response.latencyMs });
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'STT test failed.');
+    } finally {
+      setSttTesting(false);
     }
   };
 
@@ -441,6 +536,140 @@ export function ModelsPanel({
           </p>
         </Card>
       </div>
+
+      <Card className="mt-4 p-5" delay={0.08}>
+        <SectionTitle hint="widget mic + image upload">
+          <span className="inline-flex items-center gap-2">
+            <Mic className="h-4 w-4" /> Vision &amp; Voice (Whisper / STT)
+          </span>
+        </SectionTitle>
+        <div className="grid gap-5 lg:grid-cols-2">
+          <div className="space-y-3">
+            <div className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 bg-white/60 p-3 dark:border-slate-800 dark:bg-slate-950/30">
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-slate-800 dark:text-slate-100">
+                  Supports Vision (image attachments)
+                </p>
+                <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                  Sends photos to the model as OpenAI{' '}
+                  <code className="rounded bg-slate-100 px-1 dark:bg-slate-800">image_url</code> parts.
+                  Turn this off for text-only models — the widget then hides the photo button instead of
+                  sending images the model would reject.
+                </p>
+              </div>
+              <Toggle
+                checked={visionEnabled}
+                onChange={(value) => {
+                  setVisionEnabled(value);
+                  setSaved(null);
+                  setResult(null);
+                }}
+                label="Supports vision"
+              />
+            </div>
+
+            <div className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 bg-white/60 p-3 dark:border-slate-800 dark:bg-slate-950/30">
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-slate-800 dark:text-slate-100">
+                  Enable Voice Input (Whisper / Local STT)
+                </p>
+                <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                  Adds the microphone to the widget and transcribes Telegram voice notes through your
+                  own Whisper endpoint. Audio is never stored on the server.
+                </p>
+              </div>
+              <Toggle
+                checked={sttDraft.enabled}
+                onChange={(value) => patchStt({ enabled: value })}
+                label="Enable voice input"
+              />
+            </div>
+
+            <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-3 dark:border-slate-700 dark:bg-slate-950/40">
+              <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                Probes the endpoint with the draft settings — no need to save first.
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                {sttResult ? (
+                  <StatusPill ok={sttResult.ok}>
+                    {sttResult.ok ? 'STT reachable' : 'STT failed'} · {sttResult.latencyMs} ms
+                  </StatusPill>
+                ) : (
+                  <Badge>Not tested</Badge>
+                )}
+                <Button variant="secondary" onClick={() => void testStt()} loading={sttTesting}>
+                  <TestTube2 className="h-4 w-4" /> Test STT
+                </Button>
+              </div>
+              {sttResult ? (
+                <p className="mt-2 whitespace-pre-wrap text-xs text-slate-500 dark:text-slate-400">
+                  {sttResult.message}
+                </p>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="grid content-start gap-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="STT provider">
+                <select
+                  value={sttDraft.provider}
+                  onChange={(event) => applySttProvider(event.target.value as SttProviderId)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950/60"
+                >
+                  {STT_PROVIDERS.map((provider) => (
+                    <option key={provider.id} value={provider.id}>
+                      {provider.label}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field label="Model">
+                <TextInput
+                  value={sttDraft.model}
+                  onChange={(event) => patchStt({ model: event.target.value })}
+                  placeholder="whisper-1"
+                />
+              </Field>
+            </div>
+            <Field label="Base URL" hint="whisper.cpp: /inference · OpenAI-compatible: /v1">
+              <TextInput
+                value={sttDraft.baseUrl}
+                onChange={(event) => patchStt({ baseUrl: event.target.value })}
+                placeholder="http://127.0.0.1:8000/v1"
+              />
+            </Field>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Language hint" hint="empty = auto-detect">
+                <TextInput
+                  value={sttDraft.language}
+                  onChange={(event) => patchStt({ language: event.target.value })}
+                  placeholder="ru, en or auto"
+                />
+              </Field>
+              <SecretField
+                label="API key (optional)"
+                status={config.stt.apiKey}
+                value={sttDraft.apiKey}
+                onChange={(value) => patchStt({ apiKey: value })}
+                hint="Leave blank to keep the saved key"
+              />
+            </div>
+            <p className="text-[11px] leading-relaxed text-slate-400">
+              Local servers need no key: faster-whisper-server / speaches at{' '}
+              <code className="rounded bg-slate-100 px-1 dark:bg-slate-800">
+                http://127.0.0.1:8000/v1
+              </code>{' '}
+              or native whisper.cpp at{' '}
+              <code className="rounded bg-slate-100 px-1 dark:bg-slate-800">
+                http://127.0.0.1:8080/inference
+              </code>
+              . Requests time out after {Math.round(config.stt.timeoutMs / 1_000)}s and accept up to{' '}
+              {Math.round(config.stt.maxAudioBytes / (1024 * 1024))} MB of audio.
+            </p>
+          </div>
+        </div>
+      </Card>
 
       <div className="mt-4 grid gap-4 lg:grid-cols-2">
         <Card className="p-5" delay={0.1}>
